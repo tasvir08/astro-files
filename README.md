@@ -1,4 +1,4 @@
-# Astro Files 2.1.1
+# Astro Files 2.2.0
 
 An extremely fast, clean alternative file manager for Linux Mint.
 Native Rust desktop app (egui) — not a web page, no Electron, one small binary.
@@ -13,8 +13,8 @@ Small icon toolbar with tooltips — no big labeled buttons, no clutter text.
 
 ## Install on Mint (easiest)
 
-1. Download `astro-files_2.1.1_amd64.deb`
-2. Double-click it and click **Install** (or: `sudo apt install ./astro-files_2.1.1_amd64.deb`)
+1. Download `astro-files_2.2.0_amd64.deb`
+2. Double-click it and click **Install** (or: `sudo apt install ./astro-files_2.2.0_amd64.deb`)
 3. Open **Astro Files** from your application menu.
 
 Alternative (no sudo): unzip `astro-files.zip`, then run `./install.sh`.
@@ -27,6 +27,18 @@ If needed: `sudo apt install libxkbcommon-x11-0 libxcb-xkb1 libgl1 libx11-6`
 The binary was built on Ubuntu 24.04, so it runs on current/newest Mint
 releases (glibc 2.39+). On much older Mint versions, build from source:
 install Rust from https://rustup.rs, then `cargo build --release`.
+
+## What's new in 2.2.0
+
+- **Ctrl+C / Ctrl+X / Ctrl+V / Ctrl+A fixed.** Any focused widget used to
+  block file shortcuts, and egui Copy/Cut/Paste events were not handled.
+  Shortcuts now work whenever the file list is in use; only a real text
+  field (search, address bar, dialogs) keeps them for text editing.
+  Nemo clipboard interop is unchanged.
+- **Copy/move progress popup.** A small overlay card (bottom-right, like
+  Nemo) shows percent, progress bar, files done/total, size done/total,
+  speed, time remaining, current file, and Pause/Resume + Cancel. It is
+  an overlay and can never resize or shift the layout.
 
 ## What's new in 2.1.1
 

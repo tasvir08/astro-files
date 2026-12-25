@@ -386,6 +386,7 @@ enum Msg {
     OpProgress {
         label: String,
         frac: f32,
+        snap: Option<engine::ProgressSnap>,
     },
     OpDone {
         label: String,
@@ -1270,6 +1271,8 @@ struct App {
     redo_stack: Vec<Undo>,
     op_ctl: Option<engine::OpControl>,
     op_detail: String,
+    op_snap: Option<engine::ProgressSnap>,
+    op_title: String,
     index: search_index::SharedIndex,
     index_count: usize,
     search_global: bool,
@@ -1378,6 +1381,8 @@ impl App {
             redo_stack: Vec::new(),
             op_ctl: None,
             op_detail: String::new(),
+            op_snap: None,
+            op_title: String::new(),
             index: search_index::shared(),
             index_count: 0,
             search_global: false,
@@ -1660,9 +1665,10 @@ impl App {
                     };
                     self.resort_and_refilter();
                 }
-                Msg::OpProgress { label, frac } => {
+                Msg::OpProgress { label, frac, snap } => {
                     self.op_label = Some(label);
                     self.op_frac = Some(frac);
+                    if snap.is_some() { self.op_snap = snap; }
                 }
                 Msg::OpDone {
                     label,
@@ -1674,6 +1680,8 @@ impl App {
                     self.op_frac = None;
                     self.op_ctl = None;
                     self.op_detail.clear();
+                    self.op_snap = None;
+                    self.op_title.clear();
                     if let Some(conflicts_str) = label.strip_prefix("__overwrite__") {
                         // Paste worker found conflicts: ask, then re-run.
                         let conflicts: Vec<String> =
@@ -2219,6 +2227,8 @@ impl App {
         self.op_ctl = Some(ctl.clone());
         self.op_label = Some("Pasting…".to_string());
         self.op_frac = Some(0.0);
+        self.op_snap = None;
+        self.op_title = "Copying / moving…".to_string();
         std::thread::spawn(move || {
             let (paths, cut) = match read_files_from_system_clipboard() {
                 Some(sys) => sys,
@@ -2296,9 +2306,11 @@ impl App {
             let progress = move |snap: engine::ProgressSnap| {
                 let speed = if snap.speed_bps > 0.0 { format!(" · {}/s", human_size(snap.speed_bps as u64)) } else { String::new() };
                 let eta = snap.eta_secs.filter(|e| *e > 0.5).map(|e| format!(" · {}s left", e.ceil() as u64)).unwrap_or_default();
+                let frac = snap.frac();
                 let _ = tx2.send(Msg::OpProgress {
                     label: format!("{verb} {}/{} files · {} / {}{speed}{eta}", snap.done_files, snap.total_files, human_size(snap.done_bytes), human_size(snap.total_bytes)),
-                    frac: snap.frac(),
+                    frac,
+                    snap: Some(snap),
                 });
             };
             let mut errs = if cut {
@@ -2831,6 +2843,51 @@ enum Act {
     UndoHistory,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FileShortcut { Copy, Cut, Paste, SelectAll }
+
+/// Decide file shortcuts. egui/winit may deliver Ctrl+C/X/V as
+/// Event::Copy/Cut/Paste instead of (or as well as) a key press, so both
+/// forms count. A focused *button/row* must not block shortcuts; only a
+/// real text field (search/address/dialog/palette) keeps them for text.
+fn file_shortcut(
+    ctrl: bool,
+    shift: bool,
+    key: Option<egui::Key>,
+    copy_event: bool,
+    cut_event: bool,
+    paste_event: bool,
+    text_focused: bool,
+) -> Option<FileShortcut> {
+    if text_focused {
+        return None;
+    }
+    if copy_event || (ctrl && !shift && key == Some(egui::Key::C)) {
+        Some(FileShortcut::Copy)
+    } else if cut_event || (ctrl && !shift && key == Some(egui::Key::X)) {
+        Some(FileShortcut::Cut)
+    } else if paste_event || (ctrl && !shift && key == Some(egui::Key::V)) {
+        Some(FileShortcut::Paste)
+    } else if ctrl && !shift && key == Some(egui::Key::A) {
+        Some(FileShortcut::SelectAll)
+    } else {
+        None
+    }
+}
+
+fn fmt_eta(secs: Option<f64>) -> String {
+    match secs {
+        Some(e) if e.is_finite() && e >= 0.0 => {
+            let e = e.ceil() as u64;
+            if e < 60 { format!("{e}s left") }
+            else if e < 3600 { format!("{}m {:02}s left", e / 60, e % 60) }
+            else { format!("{}h {:02}m left", e / 3600, (e % 3600) / 60) }
+        }
+        _ => "estimating…".to_string(),
+    }
+}
+
+
 impl App {
     fn apply_act(&mut self, act: Act, ctx: &egui::Context) {
         match act {
@@ -3155,8 +3212,94 @@ impl App {
         self.update_preview();
     }
 
+
+    /// Copy/move progress popup: a foreground overlay card (like Nemo /
+    /// rustyfiles). It lives in an egui::Area anchored to the window, so
+    /// it can NEVER resize panels or shift layout (2.1.1 lesson).
+    fn progress_popup(&mut self, ctx: &egui::Context, pal: &Pal) {
+        let Some(ctl) = self.op_ctl.clone() else { return };
+        let paused = ctl.paused.load(std::sync::atomic::Ordering::Relaxed);
+        let snap = self.op_snap.clone();
+        let frac = self.op_frac.unwrap_or(0.0).clamp(0.0, 1.0);
+        let title = if paused {
+            "Paused".to_string()
+        } else if !self.op_title.is_empty() {
+            self.op_title.clone()
+        } else {
+            "Copying / moving…".to_string()
+        };
+        egui::Area::new(egui::Id::new("op_progress_popup"))
+            .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-18.0, -46.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::none()
+                    .fill(pal.surface)
+                    .stroke(egui::Stroke::new(1.0_f32, pal.border))
+                    .rounding(egui::Rounding::same(14.0))
+                    .inner_margin(egui::Margin::symmetric(16.0, 14.0))
+                    .shadow(egui::epaint::Shadow { offset: egui::vec2(0.0, 6.0), blur: 18.0, spread: 0.0, color: egui::Color32::from_black_alpha(110) })
+                    .show(ui, |ui| {
+                        ui.set_width(360.0);
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(egui::RichText::new(title).size(15.0).strong().color(pal.text));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.label(egui::RichText::new(format!("{:.0}%", frac * 100.0)).size(15.0).strong().color(pal.accent));
+                            });
+                        });
+                        ui.add_space(8.0);
+                        // Paint-only bar inside the overlay card.
+                        let (rect, _) = ui.allocate_exact_size(egui::vec2(360.0, 10.0), egui::Sense::hover());
+                        ui.painter().rect_filled(rect, 5.0, pal.surface2);
+                        let mut fill = rect;
+                        fill.set_width(rect.width() * frac);
+                        if frac > 0.0 {
+                            ui.painter().rect_filled(fill, 5.0, pal.accent);
+                        }
+                        ui.add_space(8.0);
+                        if let Some(s) = &snap {
+                            let speed = if s.speed_bps > 0.0 { format!("{}/s", human_size(s.speed_bps as u64)) } else { "—/s".to_string() };
+                            ui.label(egui::RichText::new(format!(
+                                "{} of {} files  ·  {} / {}",
+                                s.done_files, s.total_files,
+                                human_size(s.done_bytes), human_size(s.total_bytes)
+                            )).size(13.0).color(pal.text));
+                            ui.label(egui::RichText::new(format!(
+                                "Speed {speed}  ·  {}",
+                                fmt_eta(s.eta_secs)
+                            )).size(13.0).color(pal.muted));
+                            if !s.current.is_empty() {
+                                ui.label(egui::RichText::new(truncate_to(&s.current, 52)).size(12.0).color(pal.faint));
+                            }
+                        } else if let Some(label) = &self.op_label {
+                            ui.label(egui::RichText::new(truncate_to(label, 52)).size(13.0).color(pal.muted));
+                        }
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            if ui.button(if paused { "▶ Resume" } else { "⏸ Pause" }).clicked() {
+                                ctl.paused.store(!paused, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            if ui.button("✕ Cancel").clicked() {
+                                ctl.cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+                                ctl.paused.store(false, std::sync::atomic::Ordering::Relaxed);
+                            }
+                        });
+                    });
+            });
+        ctx.request_repaint_after(Duration::from_millis(80));
+    }
+
+
     fn handle_keys(&mut self, ctx: &egui::Context, acts: &std::cell::RefCell<Vec<Act>>) {
-        let typing = ctx.memory(|m| m.focused().is_some());
+        // Only real text entry blocks file shortcuts. Previously ANY
+        // focused widget (a clicked row/button/search box left focused)
+        // set typing=true forever, so Ctrl+C/V/X/A silently did nothing.
+        let focused_id = ctx.memory(|m| m.focused());
+        let text_focused = self.palette.is_some()
+            || !matches!(self.dialog, Dialog::None)
+            || focused_id == Some(egui::Id::new("filter_edit"))
+            || focused_id == Some(egui::Id::new("path_edit"));
+        let typing = text_focused;
         let (ctrl, shift, alt) =
             ctx.input(|i| (i.modifiers.ctrl, i.modifiers.shift, i.modifiers.alt));
         let pressed = |k: egui::Key| ctx.input(|i| i.key_pressed(k));
@@ -3233,6 +3376,32 @@ impl App {
             push(Act::MoveToOtherPane);
             return;
         }
+        // File shortcuts first-class: handle egui Copy/Cut/Paste events
+        // as well as Ctrl+key, whenever no text field owns the keyboard.
+        {
+            let (copy_ev, cut_ev, paste_ev, key) = ctx.input(|i| {
+                let mut c = false; let mut x = false; let mut v = false; let mut k = None;
+                for e in &i.events {
+                    match e {
+                        egui::Event::Copy => c = true,
+                        egui::Event::Cut => x = true,
+                        egui::Event::Paste(_) => v = true,
+                        egui::Event::Key { key, pressed: true, .. } => k = Some(*key),
+                        _ => {}
+                    }
+                }
+                (c, x, v, k)
+            });
+            if let Some(sc) = file_shortcut(ctrl, shift, key, copy_ev, cut_ev, paste_ev, text_focused) {
+                match sc {
+                    FileShortcut::Copy => push(Act::Copy),
+                    FileShortcut::Cut => push(Act::Cut),
+                    FileShortcut::Paste => push(Act::Paste),
+                    FileShortcut::SelectAll => push(Act::SelectAll),
+                }
+                return;
+            }
+        }
         if ctrl && (pressed(egui::Key::Y) || (shift && pressed(egui::Key::Z))) {
             push(Act::Redo);
             return;
@@ -3289,14 +3458,6 @@ impl App {
             self.settings.hidden = !self.settings.hidden;
             save_settings(&self.settings);
             self.refilter();
-        } else if ctrl && pressed(egui::Key::A) {
-            push(Act::SelectAll);
-        } else if ctrl && pressed(egui::Key::C) {
-            push(Act::Copy);
-        } else if ctrl && pressed(egui::Key::X) {
-            push(Act::Cut);
-        } else if ctrl && pressed(egui::Key::V) {
-            push(Act::Paste);
         } else if ctrl && pressed(egui::Key::Z) {
             push(Act::Undo);
         } else if ctrl && shift && pressed(egui::Key::N) {
@@ -3790,6 +3951,19 @@ impl eframe::App for App {
         if self.loading {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
+        // Demo progress card for screenshot proof (ASTRO_DEMO_PROGRESS=1).
+        if self.screenshot.is_some() && std::env::var_os("ASTRO_DEMO_PROGRESS").is_some() && self.op_ctl.is_none() {
+            self.op_ctl = Some(engine::OpControl::new());
+            self.op_title = "Copying…".to_string();
+            self.op_label = Some("Copying 1,240/2,000 files".to_string());
+            self.op_frac = Some(0.62);
+            self.op_snap = Some(engine::ProgressSnap {
+                done_bytes: 3_221_225_472, total_bytes: 5_368_709_120,
+                done_files: 1240, total_files: 2000,
+                speed_bps: 184_549_376.0, eta_secs: Some(12.0),
+                current: "holiday-video.mp4".to_string(),
+            });
+        }
         // Screenshot proof mode: capture after the UI settles, write PPM, exit.
         if self.screenshot.is_some() && !self.screenshot_done {
             self.screenshot_frames += 1;
@@ -3822,6 +3996,7 @@ impl eframe::App for App {
         let pal = self.pal();
         let acts = std::cell::RefCell::new(Vec::<Act>::new());
         self.handle_keys(ctx, &acts);
+        self.progress_popup(ctx, &pal);
 
         // ---- Tab bar ------------------------------------------------------
         fixed_height_panel(true, "tabs2", TAB_BAR_H)
@@ -6987,6 +7162,31 @@ mod tests {
     fn truncate_works() {
         assert_eq!(truncate_to("hello", 10), "hello");
         assert_eq!(truncate_to("hello world", 5), "hell…");
+    }
+
+    #[test]
+    fn file_shortcuts_work_unless_text_field_focused() {
+        use egui::Key;
+        // Ctrl+key form
+        assert_eq!(file_shortcut(true,false,Some(Key::C),false,false,false,false), Some(FileShortcut::Copy));
+        assert_eq!(file_shortcut(true,false,Some(Key::X),false,false,false,false), Some(FileShortcut::Cut));
+        assert_eq!(file_shortcut(true,false,Some(Key::V),false,false,false,false), Some(FileShortcut::Paste));
+        assert_eq!(file_shortcut(true,false,Some(Key::A),false,false,false,false), Some(FileShortcut::SelectAll));
+        // egui Copy/Cut/Paste event form (no key press delivered)
+        assert_eq!(file_shortcut(true,false,None,true,false,false,false), Some(FileShortcut::Copy));
+        assert_eq!(file_shortcut(true,false,None,false,true,false,false), Some(FileShortcut::Cut));
+        assert_eq!(file_shortcut(true,false,None,false,false,true,false), Some(FileShortcut::Paste));
+        // Text field owns keyboard: shortcuts stay text editing
+        assert_eq!(file_shortcut(true,false,Some(Key::V),false,false,true,true), None);
+        assert_eq!(file_shortcut(true,false,Some(Key::A),false,false,false,true), None);
+        // Shift variants are other commands (copy-to-pane / preview)
+        assert_eq!(file_shortcut(true,true,Some(Key::C),false,false,false,false), None);
+        assert_eq!(file_shortcut(true,true,Some(Key::V),false,false,false,false), None);
+        // No ctrl, no shortcut
+        assert_eq!(file_shortcut(false,false,Some(Key::C),false,false,false,false), None);
+        assert_eq!(fmt_eta(Some(12.0)), "12s left");
+        assert_eq!(fmt_eta(Some(125.0)), "2m 05s left");
+        assert_eq!(fmt_eta(None), "estimating…");
     }
 
     #[test]
