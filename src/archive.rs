@@ -12,13 +12,14 @@ pub struct ArchiveEntry {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum ArchiveKind { Zip, Tar, TarGz }
+pub enum ArchiveKind { Zip, Tar, TarGz, Ext }
 
 pub fn archive_kind(path: &Path) -> Option<ArchiveKind> {
     let name = path.file_name()?.to_string_lossy().to_lowercase();
     if name.ends_with(".zip") { Some(ArchiveKind::Zip) }
     else if name.ends_with(".tar.gz") || name.ends_with(".tgz") { Some(ArchiveKind::TarGz) }
     else if name.ends_with(".tar") { Some(ArchiveKind::Tar) }
+    else if name.ends_with(".7z") || name.ends_with(".rar") || name.ends_with(".iso") { Some(ArchiveKind::Ext) }
     else { None }
 }
 pub fn is_archive(path: &Path) -> bool { archive_kind(path).is_some() }
@@ -47,6 +48,11 @@ pub fn list_archive(path: &Path) -> Result<Vec<ArchiveEntry>, String> {
                 }
             }
             Ok(out)
+        }
+        ArchiveKind::Ext => {
+            // 7z/RAR/ISO via 7z/bsdtar CLI (media2), graceful install hint.
+            let entries = crate::media2::list_ext_archive(path)?;
+            Ok(entries.into_iter().filter_map(|e| clean_inner(&e.name).map(|inner| ArchiveEntry { inner, is_dir: e.is_dir, size: e.size, modified: e.modified })).collect())
         }
         ArchiveKind::Tar | ArchiveKind::TarGz => {
             let f = fs::File::open(path).map_err(|e| e.to_string())?;
@@ -112,6 +118,9 @@ pub fn extract_archive(path: &Path, dest: &Path) -> Result<usize, String> {
     let compressed = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     let mut total: u64 = 0; let mut count = 0usize;
     match archive_kind(path).ok_or("not a supported archive")? {
+        ArchiveKind::Ext => {
+            return crate::media2::extract_ext_archive(path, dest);
+        }
         ArchiveKind::Zip => {
             let f = fs::File::open(path).map_err(|e| e.to_string())?;
             let mut ar = zip::ZipArchive::new(f).map_err(|e| e.to_string())?;
@@ -169,6 +178,13 @@ pub fn extract_entry_to_temp(path: &Path, inner: &str) -> Result<PathBuf, String
     let out = base.join(&name);
     fs::create_dir_all(&base).map_err(|e| e.to_string())?;
     match archive_kind(path).ok_or("not a supported archive")? {
+        ArchiveKind::Ext => {
+            let tmp = base.join("ext-extract");
+            let _ = fs::remove_dir_all(&tmp);
+            crate::media2::extract_ext_archive(path, &tmp)?;
+            let src = safe_join(&tmp, inner).ok_or("unsafe entry")?;
+            fs::copy(&src, &out).map_err(|e| e.to_string())?;
+        }
         ArchiveKind::Zip => {
             let f = fs::File::open(path).map_err(|e| e.to_string())?;
             let mut ar = zip::ZipArchive::new(f).map_err(|e| e.to_string())?;

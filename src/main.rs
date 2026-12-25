@@ -10,6 +10,9 @@
 //! with progress, and a much faster sort (precomputed lowercase names).
 
 mod archive;
+mod content_search;
+mod media2;
+mod verify;
 mod engine;
 mod extras;
 mod media;
@@ -196,6 +199,7 @@ struct Settings {
     dark: bool,
     compact: bool,
     grid: bool,
+    columns: bool,
     hidden: bool,
     folders_first: bool,
     preview: bool,
@@ -210,6 +214,7 @@ impl Default for Settings {
             dark: true,
             compact: false,
             grid: false,
+            columns: false,
             hidden: false,
             folders_first: true,
             preview: true,
@@ -246,6 +251,7 @@ fn load_settings() -> Settings {
                 "dark" => s.dark = b,
                 "compact" => s.compact = b,
                 "grid" => s.grid = b,
+                "columns" => s.columns = b,
                 "hidden" => s.hidden = b,
                 "folders_first" => s.folders_first = b,
                 "preview" => s.preview = b,
@@ -507,7 +513,7 @@ fn category_of(path: &Path, is_dir: bool, is_symlink: bool) -> Cat {
 }
 
 fn is_image_ext(ext: &str) -> bool {
-    matches!(ext, "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp")
+    matches!(ext, "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "svg" | "svgz" | "mp4" | "mkv" | "webm" | "mov" | "avi" | "mp3" | "flac" | "ogg" | "m4a")
 }
 
 fn is_text_ext(ext: &str) -> bool {
@@ -1021,6 +1027,17 @@ fn read_files_from_system_clipboard() -> Option<(Vec<PathBuf>, bool)> {
 /// Decode + downscale an image for thumbnail/preview. Runs on worker
 /// threads only. Skips absurdly large sources.
 fn decode_thumbnail(path: &Path, max_px: u32) -> Option<(usize, usize, Vec<u8>)> {
+    if media2::is_svg_path(path) {
+        return media2::svg_thumbnail(path, max_px).ok();
+    }
+    if media2::is_video_path(path) {
+        return media2::video_thumbnail(path, max_px).ok();
+    }
+    if media2::is_audio_path(path) {
+        if let Ok(img) = media2::audio_cover_thumbnail(path, max_px) {
+            return Some(img);
+        }
+    }
     let meta = fs::metadata(path).ok()?;
     if meta.len() > 64 * 1024 * 1024 {
         return None;
@@ -1496,6 +1513,44 @@ impl App {
         if query.is_empty() {
             return;
         }
+        // Content/filter search (ext:pdf size:>10mb date:>2026-01-01
+        // content:word type:image) runs recursively under current folder.
+        {
+            let parsed = content_search::ParsedQuery::parse(&self.filter_text);
+            if parsed.has_filters() || !parsed.content_terms.is_empty() {
+                let gen = self.next_gen();
+                self.loading = true;
+                self.loading_since = Some(Instant::now());
+                self.searching = true;
+                self.search_global = false;
+                self.entries.clear();
+                self.display.clear();
+                self.clear_selection();
+                self.status = format!("Searching contents/filters under {} …", self.cwd.display());
+                let root = self.cwd.clone();
+                let tx = self.tx.clone();
+                let gen_counter = self.gen.clone();
+                let offset = self.offset_secs;
+                std::thread::spawn(move || {
+                    let t0 = Instant::now();
+                    let cancel = std::sync::atomic::AtomicBool::new(false);
+                    let mut outcome = content_search::SearchOutcome::default();
+                    let mut batch: Vec<Entry> = Vec::new();
+                    let mut total = 0usize;
+                    content_search::search_each(&root, &parsed, &content_search::SearchOptions::default(), &cancel, &mut outcome, &mut |hit| {
+                        if gen_counter.load(Ordering::SeqCst) != gen { return false; }
+                        if let Some(e) = entry_for_path(&hit.path, offset) { batch.push(e); total += 1; }
+                        if batch.len() >= 128 {
+                            if tx.send(Msg::SearchBatch { gen, entries: std::mem::take(&mut batch) }).is_err() { return false; }
+                        }
+                        total < 100_000
+                    });
+                    if !batch.is_empty() { let _ = tx.send(Msg::SearchBatch { gen, entries: batch }); }
+                    let _ = tx.send(Msg::SearchDone { gen, elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0, truncated: outcome.truncated });
+                });
+                return;
+            }
+        }
         // Instant global search from the home index when available.
         let idx_opt = self.index.read().ok().and_then(|g| g.clone());
         if let Some(idx) = idx_opt {
@@ -1898,7 +1953,7 @@ impl App {
         self.was_focused = focused;
         if self.mounts_refreshed.elapsed() > Duration::from_secs(15) {
             self.mounts_refreshed = Instant::now();
-            self.mounts_list = extras::mounts();
+            { let mut m = extras::mounts(); for g in verify::gvfs_mounts() { if !m.iter().any(|(_,p)| p==&g.1) { m.push(g); } } self.mounts_list = m; }
             self.bookmarks = extras::gtk_bookmarks();
         }
         if self.watch_pending
@@ -2320,6 +2375,13 @@ impl App {
             };
             let cancelled = errs.iter().any(|e| e == "cancelled");
             errs.retain(|e| e != "cancelled");
+            // Verify copy (not move: sources gone) byte-for-byte via hash.
+            if !cut && !cancelled && errs.is_empty() {
+                let mismatches = verify::verify_pairs(&pairs);
+                for m in mismatches.iter().take(5) {
+                    errors.push(format!("verify failed: {}", m.reason()));
+                }
+            }
             errors.extend(errs);
             // Backups: delete on success, restore on failure/cancel where dst missing.
             for (b, dst) in &backups {
@@ -2593,6 +2655,25 @@ impl App {
                 let img = media::pdf_first_page_png(&path, 900)
                     .ok()
                     .and_then(|png| decode_thumbnail(&png, 640));
+                let _ = tx.send(Msg::PreviewImg { path, img });
+            });
+        } else if !e.is_dir && media2::is_audio_path(&e.path) {
+            let tx = self.tx.clone();
+            let path = e.path.clone();
+            std::thread::spawn(move || {
+                let text = media2::audio_info(&path).ok().map(|i| {
+                    let mut t = i.display_title().unwrap_or_default();
+                    if !t.is_empty() { t.push('\n'); }
+                    t.push_str(&i.summary_line());
+                    t
+                });
+                let _ = tx.send(Msg::PreviewText { path, text });
+            });
+            // cover art too
+            let tx = self.tx.clone();
+            let path = e.path.clone();
+            std::thread::spawn(move || {
+                let img = media2::audio_cover_thumbnail(&path, 640).ok();
                 let _ = tx.send(Msg::PreviewImg { path, img });
             });
         } else if !e.is_dir && is_text_ext(&ext) && e.size <= 4 * 1024 * 1024 {
@@ -4259,7 +4340,7 @@ impl eframe::App for App {
                         [200.0, 34.0],
                         egui::TextEdit::singleline(&mut self.filter_text)
                             .id(egui::Id::new("filter_edit"))
-                            .hint_text("Search files…")
+                            .hint_text("Search… ext:pdf content:word")
                             .vertical_align(egui::Align::Center),
                     );
                     if self.focus_filter {
@@ -7105,7 +7186,7 @@ mod tests {
         assert_eq!(category_of(Path::new("dir"), true, false), Cat::Folder);
         assert_eq!(category_of(Path::new("x"), false, true), Cat::Link);
         assert!(is_image_ext("jpg"));
-        assert!(!is_image_ext("svg"));
+        assert!(is_image_ext("svg"));
         assert!(is_text_ext("md"));
     }
 
