@@ -1,0 +1,6 @@
+/target/
+*.deb
+*.zip
+*.ppm
+/astro-files
+.DS_Store

@@ -1,0 +1,160 @@
+# Astro Files 1.2.0
+
+An extremely fast, clean alternative file manager for Linux Mint.
+Native Rust desktop app (egui) — not a web page, no Electron, one small binary.
+
+Normal, familiar layout like Mint's Nemo / Windows Explorer — sidebar,
+toolbar, breadcrumbs, search, list/grid, right-click menus, status bar —
+with a subtle deep-space dark theme (dark charcoal/navy-black, mint-green
+accent, faint stars in the sidebar only) and a clean light theme if you prefer.
+Small icon toolbar with tooltips — no big labeled buttons, no clutter text.
+
+![Astro Files list view](screenshot-astro.png)
+![Astro Files grid view](screenshot-astro.png)
+
+## Install on Mint (easiest)
+
+1. Download `astro-files_1.2.0_amd64.deb`
+2. Double-click it and click **Install** (or: `sudo apt install ./astro-files_1.2.0_amd64.deb`)
+3. Open **Astro Files** from your application menu.
+
+Alternative (no sudo): unzip `astro-files.zip`, then run `./install.sh`.
+It installs the binary, menu entry, and icon into your home folder.
+
+Runtime libraries (normally already on Mint):
+`libxkbcommon-x11-0 libxcb-xkb1 libgl1 libx11-6 libc6`
+If needed: `sudo apt install libxkbcommon-x11-0 libxcb-xkb1 libgl1 libx11-6`
+
+The binary was built on Ubuntu 24.04, so it runs on current/newest Mint
+releases (glibc 2.39+). On much older Mint versions, build from source:
+install Rust from https://rustup.rs, then `cargo build --release`.
+
+## What's new in 1.2.0
+
+- **Renamed to Astro Files** (was FastMint Files). Settings now live in
+  `~/.config/astro-files/`; old FastMint settings are read on first run.
+- **Auto-refresh** — the current folder is checked every ~1.5 seconds on a
+  background thread (cheap name fingerprint, no UI freeze). New downloads,
+  deletions, and renames appear automatically, preserving your selection,
+  scroll position, sort, and filter. It also refreshes when the window
+  regains focus, and never interrupts a rename dialog or a drag.
+
+## What's new in 1.1.1
+
+- **Dark, not purple** — charcoal/navy-black theme with a mint-green accent.
+- **Aligned address bar** — breadcrumb text perfectly centered in its box,
+  every toolbar control the same height.
+- **Small icons only** — new folder/file, paste, terminal, hidden files,
+  list/grid, preview and settings are small toolbar icons with tooltips.
+- **No clutter** — sidebar branding and shortcut hint text removed.
+
+## What's new in 1.1.0
+
+- **Cleaner, smoother UI** — traditional file-manager layout, refined
+  spacing/typography, rounded corners, hover/selected states, subtle
+  deep-space dark theme + light theme, comfortable/compact density.
+- **Tabs** — Ctrl+T new tab, Ctrl+W close, Ctrl+Tab switch.
+- **Preview pane** (Ctrl+P) — image and text preview with file details,
+  loaded asynchronously so browsing never stalls.
+- **Real image thumbnails** in list and grid (PNG/JPEG/GIF/BMP),
+  decoded in the background, only for visible items, cached.
+- **Drag and drop** — drag files onto folders, sidebar places, breadcrumbs,
+  or Trash. Hold Ctrl to copy instead of move.
+- **Copy/paste with Nemo** — files copied in Astro can be pasted in
+  Nemo and vice versa (uses the standard GNOME clipboard format via
+  `xclip`/`wl-copy` when available; internal clipboard always works).
+- **Toasts + progress** — small confirmations for copy/paste/trash/rename,
+  progress bar for large copies; file operations run in the background.
+- **Undo** (Ctrl+Z) for rename, move, and create.
+- **Auto-refresh** — new files (e.g. downloads) appear automatically
+  within ~1.5 seconds; no manual refresh or reopen needed.
+- **Type-to-jump** — start typing a file name to jump to it.
+- **Settings that persist** — theme, density, list/grid, hidden files,
+  folders-first, preview, and sort order are remembered in
+  `~/.config/astro-files/settings.txt`.
+- **Faster sorting** — names are lowercased once during the scan instead of
+  on every comparison; sorting 20,100 shuffled files dropped from
+  ~24–47 ms to ~10 ms in testing. Selection stats and row text are cached,
+  so large folders stay smooth.
+- Empty-folder / no-results states, disk-usage indicator in the sidebar,
+  better properties dialog, grouped right-click menus with shortcut labels,
+  app icon in menu/window/taskbar.
+
+## Features
+
+- Sidebar: Home, Desktop, Documents, Downloads, Pictures, Music, Videos,
+  Root, Trash, plus home-disk free space
+- List and grid views, both virtualized (only visible rows are drawn)
+- Sort by name / size / modified / type, folders-first option
+- Instant filter (Ctrl+F); press Enter for recursive search of all
+  subfolders (streamed results, Esc to cancel, 100,000-result cap)
+- Breadcrumb navigation + editable path bar (Ctrl+L, supports `~`)
+- Back / forward / up / refresh, tabs
+- Copy / cut / paste, rename (F2), move to Trash (Delete),
+  permanent delete with confirmation (Shift+Delete)
+- New folder / new file, multi-select (Ctrl/Shift click, Ctrl+A)
+- Hidden files toggle (Ctrl+H), properties, open terminal here, copy path
+- Status bar shows item count, selection size, and scan time in ms
+
+## Keyboard shortcuts
+
+| Key | Action |
+|---|---|
+| Ctrl+L | Edit path |
+| Ctrl+F | Filter · Enter = recursive search |
+| Ctrl+T / Ctrl+W / Ctrl+Tab | New tab / close tab / next tab |
+| Ctrl+P | Toggle preview pane |
+| Ctrl+H | Show / hide hidden files |
+| Ctrl+C / X / V | Copy / cut / paste |
+| Ctrl+Z | Undo rename / move / create |
+| Ctrl+A | Select all |
+| Ctrl+Shift+N | New folder |
+| F2 | Rename |
+| Delete / Shift+Delete | Trash / delete permanently |
+| Enter or double-click | Open |
+| Backspace, Alt+Left/Right | Up, back, forward |
+| F5 or Ctrl+R | Refresh |
+| Esc | Cancel search / clear filter / deselect |
+| Up/Down, PgUp/PgDn, Home/End | Move selection |
+| Type letters | Jump to file by name |
+| F1 or ? | Shortcut help |
+
+## Command line
+
+```
+astro-files [OPTIONS] [PATH]
+  -h, --help            Show help
+  -V, --version         Show version
+  --benchmark <DIR>     Scan DIR once, print item count and scan time
+  --grid                Start in grid view
+  --light               Start with the light theme
+  --compact             Start with compact rows
+  --no-preview          Start with the preview pane hidden
+  --screenshot <FILE>   Render once, save a PPM screenshot, exit
+```
+
+Benchmark example (20,100 files, shuffled names, warm cache):
+`items=20100 scan_ms≈71 sort_ms≈10 total_ms≈81`
+
+## Limitations (honest list)
+
+- Thumbnails/preview images: PNG, JPEG, GIF, BMP only (no WebP/SVG/PDF/video
+  decoding). Text preview shows the first part of text-like files.
+- Folder sizes are not calculated recursively (keeps browsing instant);
+  properties show item counts for folders.
+- Search matches file/folder names only, not file contents.
+- Restoring from Trash is easiest in Nemo; Astro can browse Trash and
+  delete permanently from it.
+- Copy/paste interop with Nemo needs `xclip` (X11) or `wl-copy` (Wayland);
+  without them, copy/paste still works inside Astro.
+- Undo covers rename/move/create, not trash or permanent delete.
+
+## Build from source
+
+```
+cargo build --release
+./target/release/astro-files
+cargo test
+```
+
+Source: `src/main.rs` (single file), icon in `assets/`.

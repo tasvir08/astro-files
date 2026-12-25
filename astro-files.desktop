@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Astro Files
+Comment=Extremely fast, clean alternative file manager for Linux Mint
+Exec=astro-files %U
+Icon=astro-files
+Terminal=false
+Categories=System;FileTools;FileManager;
+Keywords=files;file manager;fast;mint;
+MimeType=inode/directory;
+StartupNotify=true
