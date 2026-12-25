@@ -720,7 +720,7 @@ fn percent_decode(s: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+            if let Ok(v) = u8::from_str_radix(std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("zz"), 16) {
                 out.push(v);
                 i += 3;
                 continue;
@@ -1359,6 +1359,7 @@ struct Toast {
     kind: ToastKind,
     born: Instant,
     undoable: bool,
+    undo_depth: usize,
 }
 impl Toast {
     fn life_secs(&self) -> f32 {
@@ -1624,11 +1625,13 @@ impl App {
         self.toast_undoable(text, kind, false);
     }
     fn toast_undoable(&mut self, text: impl Into<String>, kind: ToastKind, undoable: bool) {
+        let undo_depth = if undoable { self.undo_stack.len() + 1 } else { 0 };
         self.toasts.push(Toast {
             text: text.into(),
             kind,
             born: Instant::now(),
             undoable,
+            undo_depth,
         });
         if self.toasts.len() > 4 {
             self.toasts.remove(0);
@@ -1649,7 +1652,7 @@ impl App {
                     let kids = archive::children(entries, &inner);
                     self.entries = kids.iter().map(|k| {
                         let name = k.inner.rsplit('/').next().unwrap_or(&k.inner).to_string();
-                        let modified = k.modified.map(|secs| UNIX_EPOCH + Duration::from_secs(secs.max(0) as u64));
+                        let modified = k.modified.and_then(|secs| UNIX_EPOCH.checked_add(Duration::from_secs(secs.clamp(0, 253_402_300_799) as u64)));
                         make_entry(archive_loc(&archive_path, &k.inner), name, k.is_dir, k.size, modified, self.offset_secs)
                     }).collect();
                     self.loading = false;
@@ -1980,6 +1983,7 @@ impl App {
                     }
                     if refresh {
                         self.start_scan();
+                        if self.dual { self.scan_pane2(); }
                     }
                 }
                 Msg::Toast { label, error } => {
@@ -2147,7 +2151,7 @@ impl App {
         // Refresh immediately when the window regains focus.
         let focused = ctx.input(|i| i.viewport().focused).unwrap_or(true);
         if focused && !self.was_focused {
-            self.watch_last_check = Instant::now() - Duration::from_secs(10);
+            self.watch_last_check = Instant::now().checked_sub(Duration::from_secs(10)).unwrap_or_else(Instant::now);
             if matches!(self.dialog, Dialog::None)
                 && !self.searching
                 && !self.loading
@@ -3123,6 +3127,7 @@ enum Act {
     NavigateTrash,
     EmptyTrash,
     NewTabPath(PathBuf),
+    UndoToast(usize),
     OpenWith(PathBuf),
     Open(usize),
     OpenNewTab(usize),
@@ -3342,6 +3347,14 @@ impl App {
                 self.resort_and_refilter();
             }
             Act::Undo => self.do_undo(),
+            Act::UndoToast(depth) => {
+                self.toasts.retain(|t| t.undo_depth != depth);
+                if self.undo_stack.len() == depth {
+                    self.do_undo();
+                } else {
+                    self.toast("That undo is no longer available", ToastKind::Info);
+                }
+            }
             Act::Redo => self.do_redo(),
             Act::OpenContaining(p) => {
                 if let Some(parent) = p.parent().map(|x| x.to_path_buf()) {
@@ -4030,6 +4043,7 @@ impl App {
     }
 
     fn click_select(&mut self, display_pos: usize, entry: &Entry, ctx: &egui::Context) {
+        self.active_pane = 0;
         let (ctrl, shift) = ctx.input(|i| (i.modifiers.ctrl, i.modifiers.shift));
         if shift {
             if let Some(anchor) = self.anchor {
@@ -5274,10 +5288,10 @@ impl eframe::App for App {
                                                     alpha,
                                                 )),
                                         );
-                                        if toast.undoable
+                                        if toast.undoable && alpha > 0.5
                                             && ui.button(egui::RichText::new("Undo").color(pal.accent_soft).strong()).clicked()
                                         {
-                                            acts.borrow_mut().push(Act::Undo);
+                                            acts.borrow_mut().push(Act::UndoToast(toast.undo_depth));
                                         }
                                     });
                                 });
@@ -7484,7 +7498,7 @@ fn window_icon() -> Option<egui::IconData> {
 }
 
 fn main() -> eframe::Result<()> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
     let mut start = home_dir();
     let mut explicit_path = false;
     let mut start_note: Option<String> = None;
