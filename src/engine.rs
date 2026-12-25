@@ -43,39 +43,130 @@ impl ProgressSnap {
 }
 
 #[derive(Clone, Debug)]
-enum TaskKind { File { size: u64, mode: u32, mtime: i64 }, Symlink { target: PathBuf }, Dir { mode: u32, mtime: i64 }, Other }
+enum TaskKind { File { size: u64, mode: u32, mtime: i64, mtime_nsec: i64 }, Symlink { target: PathBuf }, Dir { mode: u32, mtime: i64 }, Other }
 #[derive(Clone, Debug)]
-struct Task { src: PathBuf, dst: PathBuf, kind: TaskKind }
+struct Task { src: PathBuf, dst: PathBuf, kind: TaskKind, pair: usize, root_dst: PathBuf }
 
-pub struct Plan { tasks: Vec<Task>, pub total_bytes: u64, pub total_files: u64, errors: Vec<String> }
+pub struct Plan {
+    tasks: Vec<Task>, pub total_bytes: u64, pub total_files: u64,
+    errors: Vec<(usize, String)>, pair_count: usize,
+    /// Cross-device move: fsync each file before rename and its parent
+    /// directory after, so the source is only deleted once the copy is
+    /// durable. Plain copies skip this (speed).
+    durable: bool,
+}
 
-fn scan_one(src: &Path, dst: PathBuf, tasks: &mut Vec<Task>, total: &mut u64, errors: &mut Vec<String>) {
+/// Result of a copy/move: human errors plus, per input pair, whether that
+/// item completed fully. Callers doing replace-with-backup must settle
+/// each backup from its own pair's result, never from the global list.
+pub struct OpReport { pub errors: Vec<String>, pub pair_ok: Vec<bool> }
+
+/// True if anything occupies `p` — including a broken symlink, which
+/// `Path::exists` reports as absent.
+pub(crate) fn occupied(p: &Path) -> bool { fs::symlink_metadata(p).is_ok() }
+
+pub(crate) fn fsync_dir(p: &Path) {
+    if let Ok(f) = fs::File::open(p) { let _ = f.sync_all(); }
+}
+
+/// rename(2) silently replaces an existing destination. renameat2 with
+/// RENAME_NOREPLACE refuses instead, closing the check-then-rename race.
+pub(crate) fn rename_noreplace(src: &Path, dst: &Path) -> Result<(), String> {
+    if occupied(dst) {
+        return Err(format!("{} already exists; refusing to overwrite", dst.display()));
+    }
+    let csrc = std::ffi::CString::new(src.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
+    let cdst = std::ffi::CString::new(dst.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
+    // RENAME_NOREPLACE = 1
+    let r = unsafe { libc::syscall(libc::SYS_renameat2, libc::AT_FDCWD, csrc.as_ptr(), libc::AT_FDCWD, cdst.as_ptr(), 1u32) };
+    if r == 0 { return Ok(()); }
+    let e = std::io::Error::last_os_error();
+    if e.raw_os_error() == Some(libc::ENOSYS) || e.raw_os_error() == Some(libc::EINVAL) {
+        // Old kernel/filesystem without renameat2: re-check then rename.
+        // A narrow race remains on such systems; still never knowingly replace.
+        if occupied(dst) { return Err(format!("{} already exists; refusing to overwrite", dst.display())); }
+        return fs::rename(src, dst).map_err(|e| e.to_string());
+    }
+    Err(e.to_string())
+}
+
+/// Create `dir` and every level from `guard_from` down to it, refusing to
+/// pass through a symlink at any of those levels. Ancestors above
+/// `guard_from` are the destination the user chose, so they may be
+/// symlinks; levels the copy itself creates/enters may not — a planted
+/// symlinked subfolder must not redirect writes outside the destination.
+fn ensure_dir_guarded(dir: &Path, guard_from: &Path) -> Result<(), String> {
+    if let Some(parent) = guard_from.parent() {
+        if !parent.as_os_str().is_empty() { fs::create_dir_all(parent).map_err(|e| e.to_string())?; }
+    }
+    let rel = dir.strip_prefix(guard_from)
+        .map_err(|_| format!("{} is outside the destination folder", dir.display()))?;
+    let mut cur = guard_from.to_path_buf();
+    let mut levels = vec![cur.clone()];
+    for c in rel.components() { cur.push(c); levels.push(cur.clone()); }
+    for level in levels {
+        match fs::symlink_metadata(&level) {
+            Ok(m) if m.file_type().is_symlink() => {
+                return Err(format!("{} is a symlink; refusing to copy through it", level.display()));
+            }
+            Ok(m) if m.is_dir() => {}
+            Ok(_) => return Err(format!("{} exists and is not a folder", level.display())),
+            Err(_) => match fs::create_dir(&level) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    // Lost a race: accept only a real directory.
+                    match fs::symlink_metadata(&level) {
+                        Ok(m) if m.is_dir() && !m.file_type().is_symlink() => {}
+                        _ => return Err(format!("{} appeared during copy; refusing", level.display())),
+                    }
+                }
+                Err(e) => return Err(format!("{}: {e}", level.display())),
+            },
+        }
+    }
+    Ok(())
+}
+
+/// Ensure the parent folder of a task destination. For a top-level item
+/// the parent is the user's chosen destination folder; below that, every
+/// level from the item root down is symlink-guarded.
+fn ensure_parent(dst: &Path, root_dst: &Path) -> Result<(), String> {
+    let Some(parent) = dst.parent() else { return Ok(()) };
+    if dst == root_dst {
+        if !parent.as_os_str().is_empty() { fs::create_dir_all(parent).map_err(|e| e.to_string())?; }
+        Ok(())
+    } else {
+        ensure_dir_guarded(parent, root_dst)
+    }
+}
+
+fn scan_one(src: &Path, dst: PathBuf, pair: usize, root_dst: &Path, tasks: &mut Vec<Task>, total: &mut u64, errors: &mut Vec<(usize, String)>) {
     let meta = match fs::symlink_metadata(src) {
         Ok(m) => m,
-        Err(e) => { errors.push(format!("{}: {e}", src.display())); return; }
+        Err(e) => { errors.push((pair, format!("{}: {e}", src.display()))); return; }
     };
     let ft = meta.file_type();
     if ft.is_symlink() {
         match fs::read_link(src) {
-            Ok(target) => tasks.push(Task { src: src.to_path_buf(), dst, kind: TaskKind::Symlink { target } }),
-            Err(e) => errors.push(format!("{}: {e}", src.display())),
+            Ok(target) => tasks.push(Task { src: src.to_path_buf(), dst, kind: TaskKind::Symlink { target }, pair, root_dst: root_dst.to_path_buf() }),
+            Err(e) => errors.push((pair, format!("{}: {e}", src.display()))),
         }
     } else if ft.is_dir() {
-        tasks.push(Task { src: src.to_path_buf(), dst: dst.clone(), kind: TaskKind::Dir { mode: meta.permissions().mode(), mtime: meta.mtime() } });
+        tasks.push(Task { src: src.to_path_buf(), dst: dst.clone(), kind: TaskKind::Dir { mode: meta.permissions().mode(), mtime: meta.mtime() }, pair, root_dst: root_dst.to_path_buf() });
         match fs::read_dir(src) {
             Ok(rd) => {
                 let mut children: Vec<_> = rd.flatten().collect();
                 children.sort_unstable_by(|a, b| a.file_name().cmp(&b.file_name()));
-                for c in children { scan_one(&c.path(), dst.join(c.file_name()), tasks, total, errors); }
+                for c in children { scan_one(&c.path(), dst.join(c.file_name()), pair, root_dst, tasks, total, errors); }
             }
             // One unreadable subfolder must not abort the whole copy.
-            Err(e) => errors.push(format!("{}: could not read folder ({e})", src.display())),
+            Err(e) => errors.push((pair, format!("{}: could not read folder ({e})", src.display()))),
         }
     } else if ft.is_file() {
         *total += meta.len();
-        tasks.push(Task { src: src.to_path_buf(), dst, kind: TaskKind::File { size: meta.len(), mode: meta.permissions().mode(), mtime: meta.mtime() } });
+        tasks.push(Task { src: src.to_path_buf(), dst, kind: TaskKind::File { size: meta.len(), mode: meta.permissions().mode(), mtime: meta.mtime(), mtime_nsec: meta.mtime_nsec() }, pair, root_dst: root_dst.to_path_buf() });
     } else {
-        tasks.push(Task { src: src.to_path_buf(), dst, kind: TaskKind::Other });
+        tasks.push(Task { src: src.to_path_buf(), dst, kind: TaskKind::Other, pair, root_dst: root_dst.to_path_buf() });
     }
 }
 
@@ -139,9 +230,9 @@ fn validate_pairs(pairs: &[(PathBuf, PathBuf)]) -> Result<(), String> {
 pub fn plan_copy(pairs: &[(PathBuf, PathBuf)]) -> Result<Plan, String> {
     validate_pairs(pairs)?;
     let mut tasks = Vec::new(); let mut total = 0u64; let mut errors = Vec::new();
-    for (s, d) in pairs { scan_one(s, d.clone(), &mut tasks, &mut total, &mut errors); }
+    for (i, (s, d)) in pairs.iter().enumerate() { scan_one(s, d.clone(), i, d, &mut tasks, &mut total, &mut errors); }
     let files = tasks.iter().filter(|t| matches!(t.kind, TaskKind::File{..}|TaskKind::Symlink{..})).count() as u64;
-    Ok(Plan { tasks, total_bytes: total, total_files: files, errors })
+    Ok(Plan { tasks, total_bytes: total, total_files: files, errors, pair_count: pairs.len(), durable: false })
 }
 
 static CLONE_FAILED: Mutex<Option<HashSet<(u64,u64)>>> = Mutex::new(None);
@@ -168,18 +259,35 @@ fn set_mtime(path: &Path, mtime: i64) {
     }
 }
 
-fn copy_one_file(src: &Path, dst: &Path, size: u64, mode: u32, mtime: i64, done: &AtomicU64, ctl: &OpControl) -> Result<(), String> {
-    if let Some(p) = dst.parent() { if !p.is_dir() { fs::create_dir_all(p).map_err(|e| e.to_string())?; } }
-    let partial = {
-        let mut s = dst.as_os_str().to_os_string(); s.push(".astro-partial"); PathBuf::from(s)
-    };
-    let _ = fs::remove_file(&partial);
+static PARTIAL_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Create a uniquely named partial file next to `dst` with create_new.
+/// Never removes or truncates a pre-existing file at a predictable
+/// partial path (another operation's partial, or a planted symlink).
+fn create_partial(dst: &Path) -> Result<(PathBuf, fs::File), String> {
+    let parent = dst.parent().unwrap_or(Path::new("."));
+    let name = dst.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
+    for _ in 0..1000 {
+        let seq = PARTIAL_SEQ.fetch_add(1, Ordering::Relaxed);
+        let partial = parent.join(format!(".{name}.astro-partial-{}-{seq}", std::process::id()));
+        match fs::OpenOptions::new().write(true).create_new(true).open(&partial) {
+            Ok(f) => return Ok((partial, f)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("could not create temporary file {}: {e}", partial.display())),
+        }
+    }
+    Err(format!("could not create a unique temporary file next to {}", dst.display()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn copy_one_file(src: &Path, dst: &Path, root_dst: &Path, size: u64, mode: u32, mtime: i64, mtime_nsec: i64, durable: bool, done: &AtomicU64, ctl: &OpControl) -> Result<(), String> {
+    ensure_parent(dst, root_dst)?;
+    if occupied(dst) {
+        return Err(format!("{} already exists; refusing to overwrite", dst.display()));
+    }
+    let (partial, mut output) = create_partial(dst)?;
     let result = (|| -> Result<(), String> {
         let mut input = fs::File::open(src).map_err(|e| e.to_string())?;
-        // create_new: if something reappeared at the partial path (e.g. a
-        // planted symlink), fail instead of writing through it.
-        let mut output = fs::OpenOptions::new().write(true).create_new(true).open(&partial)
-            .map_err(|e| format!("could not create temporary file {}: {e}", partial.display()))?;
         let sdev = input.metadata().map(|m| m.dev()).unwrap_or(0);
         let ddev = output.metadata().map(|m| m.dev()).unwrap_or(1);
         let cloned = size > 0 && try_ficlone(&input, &output, sdev, ddev);
@@ -222,33 +330,55 @@ fn copy_one_file(src: &Path, dst: &Path, size: u64, mode: u32, mtime: i64, done:
                 }
             }
         }
+        // Source changed under us: the copy may be a torn mix. Refuse it
+        // (for a move this also keeps the source from being deleted).
+        let now = input.metadata().map_err(|e| e.to_string())?;
+        if now.len() != size || now.mtime() != mtime || now.mtime_nsec() != mtime_nsec {
+            return Err(format!("{} changed during copy; copy discarded", src.display()));
+        }
         if mode & 0o777 != 0o644 { output.set_permissions(fs::Permissions::from_mode(mode & 0o777)).ok(); }
+        if durable { output.sync_all().map_err(|e| e.to_string())?; }
         drop(output);
         // Size verify (default).
         let got = fs::metadata(&partial).map(|m| m.len()).unwrap_or(u64::MAX);
         if got != size { return Err(format!("size verify failed for {} ({got} != {size})", src.display())); }
-        fs::rename(&partial, dst).map_err(|e| e.to_string())?;
+        rename_noreplace(&partial, dst)?;
         set_mtime(dst, mtime);
+        if durable { if let Some(p) = dst.parent() { fsync_dir(p); } }
         Ok(())
     })();
+    // Only ever remove the partial we created with create_new above.
     if result.is_err() { let _ = fs::remove_file(&partial); }
     result
 }
 
 /// Execute a copy plan in parallel. `on_progress` called ~every 100 ms from
-/// a coordinator thread. Returns per-item errors.
-pub fn execute_plan(plan: Plan, ctl: &OpControl, on_progress: &(dyn Fn(ProgressSnap) + Sync)) -> Vec<String> {
+/// a coordinator thread. Returns errors plus per-pair completion.
+pub fn execute_plan(plan: Plan, ctl: &OpControl, on_progress: &(dyn Fn(ProgressSnap) + Sync)) -> OpReport {
     // Create dirs first (cheap, ordered), collect file/symlink tasks.
-    let mut errors: Vec<String> = plan.errors.clone();
+    let mut pair_errors: Vec<(usize, String)> = plan.errors.clone();
+    let pair_count = plan.pair_count;
+    let durable = plan.durable;
+    // Tasks still outstanding per pair; a pair is only "ok" when every
+    // one of its tasks finished without error (cancel leaves some > 0).
+    let mut remaining = vec![0usize; pair_count];
+    for t in &plan.tasks { remaining[t.pair] += 1; }
+    let remaining = Arc::new(Mutex::new(remaining));
     let mut work: Vec<Task> = Vec::new();
     let mut dir_meta: Vec<(PathBuf, u32, i64)> = Vec::new();
     for t in plan.tasks {
         match &t.kind {
             TaskKind::Dir { mode, mtime } => {
-                if let Err(e) = fs::create_dir_all(&t.dst) { errors.push(format!("{}: {e}", t.dst.display())); }
-                dir_meta.push((t.dst.clone(), *mode, *mtime));
+                match ensure_dir_guarded(&t.dst, &t.root_dst) {
+                    Ok(()) => dir_meta.push((t.dst.clone(), *mode, *mtime)),
+                    Err(e) => pair_errors.push((t.pair, format!("{}: {e}", t.dst.display()))),
+                }
+                remaining.lock().unwrap()[t.pair] -= 1;
             }
-            TaskKind::Other => errors.push(format!("{}: special file skipped", t.src.display())),
+            TaskKind::Other => {
+                pair_errors.push((t.pair, format!("{}: special file skipped", t.src.display())));
+                remaining.lock().unwrap()[t.pair] -= 1;
+            }
             _ => work.push(t),
         }
     }
@@ -270,7 +400,7 @@ pub fn execute_plan(plan: Plan, ctl: &OpControl, on_progress: &(dyn Fn(ProgressS
     for t in work { let _ = tx.send(t); }
     drop(tx);
     let stop = Arc::new(AtomicBool::new(false));
-    let err_mu = Mutex::new(Vec::<String>::new());
+    let err_mu = Mutex::new(Vec::<(usize, String)>::new());
     std::thread::scope(|scope| {
         // Coordinator: 100 ms snapshots with EMA speed + ETA.
         let coord = {
@@ -304,7 +434,7 @@ pub fn execute_plan(plan: Plan, ctl: &OpControl, on_progress: &(dyn Fn(ProgressS
         for _ in 0..workers {
             let rx = rx.clone(); let done_bytes = done_bytes.clone(); let done_files = done_files.clone();
             let current = current.clone(); let err_mu = &err_mu;
-            let current_at = current_at.clone();
+            let current_at = current_at.clone(); let remaining = remaining.clone();
             scope.spawn(move || {
                 while let Ok(t) = rx.recv() {
                     if !ctl.wait_if_paused() { break; }
@@ -317,15 +447,27 @@ pub fn execute_plan(plan: Plan, ctl: &OpControl, on_progress: &(dyn Fn(ProgressS
                         }
                     }
                     let r = match &t.kind {
-                        TaskKind::File { size, mode, mtime } => copy_one_file(&t.src, &t.dst, *size, *mode, *mtime, &done_bytes, ctl),
+                        TaskKind::File { size, mode, mtime, mtime_nsec } =>
+                            copy_one_file(&t.src, &t.dst, &t.root_dst, *size, *mode, *mtime, *mtime_nsec, durable, &done_bytes, ctl),
                         TaskKind::Symlink { target } => {
-                            if let Some(p) = t.dst.parent() { let _ = fs::create_dir_all(p); }
-                            let _ = fs::remove_file(&t.dst);
-                            std::os::unix::fs::symlink(target, &t.dst).map_err(|e| e.to_string())
+                            // Never delete whatever sits at the destination:
+                            // symlink() itself fails if the name is taken.
+                            ensure_parent(&t.dst, &t.root_dst).and_then(|()| {
+                                if occupied(&t.dst) {
+                                    Err(format!("{} already exists; refusing to overwrite", t.dst.display()))
+                                } else {
+                                    std::os::unix::fs::symlink(target, &t.dst).map_err(|e| e.to_string())
+                                }
+                            }).map(|()| { if durable { if let Some(p) = t.dst.parent() { fsync_dir(p); } } })
                         }
                         _ => Ok(()),
                     };
-                    if let Err(e) = r { if e != "cancelled" { err_mu.lock().unwrap().push(format!("{}: {e}", t.src.display())); } }
+                    // Record even "cancelled" per-pair: a pair whose last
+                    // task was cancelled mid-file must not report ok
+                    // (its replace-backup would be deleted). The string
+                    // is filtered out of the public error list below.
+                    if let Err(e) = r { let msg = if e == "cancelled" { e } else { format!("{}: {e}", t.src.display()) }; err_mu.lock().unwrap().push((t.pair, msg)); }
+                    remaining.lock().unwrap()[t.pair] -= 1;
                     done_files.fetch_add(1, Ordering::Relaxed);
                 }
             });
@@ -343,47 +485,138 @@ pub fn execute_plan(plan: Plan, ctl: &OpControl, on_progress: &(dyn Fn(ProgressS
         stop.store(true, Ordering::Relaxed);
 
     });
-    errors.extend(err_mu.into_inner().unwrap_or_default());
-    // Directory metadata last (children may have touched mtimes).
+    pair_errors.extend(err_mu.into_inner().unwrap_or_default());
+    // Directory metadata last (children may have touched mtimes). Only
+    // real directories we verified — never follow a symlink here.
     for (p, mode, mtime) in dir_meta.iter().rev() {
-        let _ = fs::set_permissions(p, fs::Permissions::from_mode(mode & 0o777));
-        set_mtime(p, *mtime);
+        if fs::symlink_metadata(p).map(|m| m.is_dir() && !m.file_type().is_symlink()).unwrap_or(false) {
+            let _ = fs::set_permissions(p, fs::Permissions::from_mode(mode & 0o777));
+            set_mtime(p, *mtime);
+        }
     }
+    let remaining = remaining.lock().unwrap();
+    let pair_ok: Vec<bool> = (0..pair_count)
+        .map(|i| remaining[i] == 0 && !pair_errors.iter().any(|(pi, _)| *pi == i))
+        .collect();
+    let mut errors: Vec<String> = pair_errors.into_iter().map(|(_, e)| e)
+        .filter(|e| e != "cancelled").collect();
     if ctl.cancelled.load(Ordering::Relaxed) { errors.push("cancelled".into()); }
-    errors
+    OpReport { errors, pair_ok }
 }
 
 pub fn copy_pairs(pairs: &[(PathBuf, PathBuf)], ctl: &OpControl, on_progress: &(dyn Fn(ProgressSnap) + Sync)) -> Vec<String> {
-    match plan_copy(pairs) { Ok(plan) => execute_plan(plan, ctl, on_progress), Err(e) => vec![e] }
+    copy_pairs_report(pairs, ctl, on_progress).errors
+}
+
+pub fn copy_pairs_report(pairs: &[(PathBuf, PathBuf)], ctl: &OpControl, on_progress: &(dyn Fn(ProgressSnap) + Sync)) -> OpReport {
+    match plan_copy(pairs) {
+        Ok(plan) => execute_plan(plan, ctl, on_progress),
+        Err(e) => OpReport { errors: vec![e], pair_ok: vec![false; pairs.len()] },
+    }
+}
+
+/// Fingerprint of a scanned source tree, for detecting changes between
+/// planning a cross-device move and deleting the source.
+fn task_fingerprint(tasks: &[Task]) -> Vec<String> {
+    tasks.iter().map(|t| match &t.kind {
+        TaskKind::File { size, mtime, mtime_nsec, .. } =>
+            format!("F {} {size} {mtime}.{mtime_nsec}", t.src.display()),
+        TaskKind::Symlink { target } => format!("L {} -> {}", t.src.display(), target.display()),
+        TaskKind::Dir { .. } => format!("D {}", t.src.display()),
+        TaskKind::Other => format!("O {}", t.src.display()),
+    }).collect()
+}
+
+/// Re-scan `src` and compare with the fingerprint taken at plan time.
+/// Any added/removed/resized/retimed file means the copy may not match
+/// the source any more, so a move must keep the source.
+fn verify_source_unchanged(src: &Path, dst: &Path, before: &[String]) -> Result<(), String> {
+    let mut tasks = Vec::new(); let mut total = 0u64; let mut errors = Vec::new();
+    scan_one(src, dst.to_path_buf(), 0, dst, &mut tasks, &mut total, &mut errors);
+    if !errors.is_empty() || task_fingerprint(&tasks) != before {
+        return Err(format!("{} changed during move; source kept, copy left at {}", src.display(), dst.display()));
+    }
+    Ok(())
+}
+
+fn fsync_tree_dirs(root: &Path) {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        fsync_dir(&d);
+        if let Ok(rd) = fs::read_dir(&d) {
+            for e in rd.flatten() {
+                if e.file_type().map(|f| f.is_dir()).unwrap_or(false) { stack.push(e.path()); }
+            }
+        }
+    }
 }
 
 /// Cut/move: rename same-filesystem, else copy+verify+delete per top item.
+/// Never replaces an existing destination, and the copy fallback runs
+/// only for EXDEV — any other rename failure is reported as-is.
 pub fn move_pairs(pairs: &[(PathBuf, PathBuf)], ctl: &OpControl, on_progress: &(dyn Fn(ProgressSnap) + Sync)) -> Vec<String> {
-    if let Err(e) = validate_pairs(pairs) { return vec![e]; }
+    move_pairs_report(pairs, ctl, on_progress).errors
+}
+
+pub fn move_pairs_report(pairs: &[(PathBuf, PathBuf)], ctl: &OpControl, on_progress: &(dyn Fn(ProgressSnap) + Sync)) -> OpReport {
+    if let Err(e) = validate_pairs(pairs) {
+        return OpReport { errors: vec![e], pair_ok: vec![false; pairs.len()] };
+    }
     let mut errors = Vec::new();
-    let mut cross: Vec<(PathBuf, PathBuf)> = Vec::new();
-    for (s, d) in pairs {
+    let mut pair_ok = vec![false; pairs.len()];
+    let mut cross: Vec<(usize, PathBuf, PathBuf)> = Vec::new();
+    for (i, (s, d)) in pairs.iter().enumerate() {
+        if occupied(d) {
+            errors.push(format!("{} already exists; refusing to overwrite", d.display()));
+            continue;
+        }
         if let Some(p) = d.parent() { let _ = fs::create_dir_all(p); }
         match fs::rename(s, d) {
-            Ok(()) => {}
+            Ok(()) => {
+                if let Some(p) = s.parent() { fsync_dir(p); }
+                if let Some(p) = d.parent() { fsync_dir(p); }
+                pair_ok[i] = true;
+            }
             // Only a cross-filesystem move falls back to copy+delete. Any
             // other rename failure (destination folder not empty, permission,
             // ...) is reported as-is: silently merging into the destination
             // and then deleting the source would destroy data.
-            Err(e) if e.raw_os_error() == Some(libc::EXDEV) => cross.push((s.clone(), d.clone())),
+            Err(e) if e.raw_os_error() == Some(libc::EXDEV) => cross.push((i, s.clone(), d.clone())),
             Err(e) => errors.push(format!("{}: could not move ({e})", s.display())),
         }
     }
     if !cross.is_empty() {
-        let errs = copy_pairs(&cross, ctl, on_progress);
-        if errs.is_empty() {
-            for (s, _) in &cross {
-                let r = if s.is_dir() && !s.is_symlink() { fs::remove_dir_all(s) } else { fs::remove_file(s) };
-                if let Err(e) = r { errors.push(format!("{}: copied but delete failed: {e}", s.display())); }
+        let cross_pairs: Vec<(PathBuf, PathBuf)> = cross.iter().map(|(_, s, d)| (s.clone(), d.clone())).collect();
+        match plan_copy(&cross_pairs) {
+            Ok(mut plan) => {
+                plan.durable = true;
+                // Snapshot each item's source before copying.
+                let snapshots: Vec<Vec<String>> = (0..cross.len()).map(|ci| {
+                    task_fingerprint(&plan.tasks.iter().filter(|t| t.pair == ci).cloned().collect::<Vec<_>>())
+                }).collect();
+                let report = execute_plan(plan, ctl, on_progress);
+                errors.extend(report.errors);
+                for (ci, (i, s, d)) in cross.iter().enumerate() {
+                    if !report.pair_ok.get(ci).copied().unwrap_or(false) { continue; }
+                    // Delete the source only if it is byte-for-byte the
+                    // tree we copied and the copy is durable on disk.
+                    if let Err(e) = verify_source_unchanged(s, d, &snapshots[ci]) {
+                        errors.push(e);
+                        continue;
+                    }
+                    fsync_tree_dirs(d);
+                    if let Some(p) = d.parent() { fsync_dir(p); }
+                    let r = if s.is_dir() && !s.is_symlink() { fs::remove_dir_all(s) } else { fs::remove_file(s) };
+                    match r {
+                        Ok(()) => { if let Some(p) = s.parent() { fsync_dir(p); } pair_ok[*i] = true; }
+                        Err(e) => errors.push(format!("{}: copied but delete failed: {e}", s.display())),
+                    }
+                }
             }
-        } else { errors.extend(errs); }
+            Err(e) => errors.push(e),
+        }
     }
-    errors
+    OpReport { errors, pair_ok }
 }
 
 /// Folder size on demand: parallel-ish walk, no symlink follow, hardlink dedup.
@@ -529,6 +762,152 @@ mod tests {
         let mode = fs::metadata(&dst).unwrap().permissions().mode();
         assert_eq!(mode & 0o7000, 0, "setuid/setgid/sticky must not be copied, mode={mode:o}");
         assert_eq!(mode & 0o777, 0o755);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn copy_refuses_existing_dst_and_broken_symlink() {
+        let base = tmp("nooverwrite");
+        let src = base.join("src.txt"); fs::write(&src, b"new").unwrap();
+        let dst = base.join("dst.txt"); fs::write(&dst, b"old").unwrap();
+        let ctl = OpControl::new();
+        let report = copy_pairs_report(&[(src.clone(), dst.clone())], &ctl, &|_| {});
+        assert!(!report.errors.is_empty() && report.pair_ok == vec![false]);
+        assert_eq!(fs::read(&dst).unwrap(), b"old", "existing file must not be replaced");
+        // Broken symlink at dst also occupies the name.
+        let broken = base.join("broken.txt");
+        std::os::unix::fs::symlink(base.join("nowhere"), &broken).unwrap();
+        let report = copy_pairs_report(&[(src, broken.clone())], &ctl, &|_| {});
+        assert!(!report.errors.is_empty());
+        assert_eq!(fs::read_link(&broken).unwrap(), base.join("nowhere"));
+        let _ = fs::remove_dir_all(&base);
+    }
+    #[test]
+    fn preexisting_partial_is_never_touched() {
+        let base = tmp("partial");
+        let src = base.join("a.txt"); fs::write(&src, b"data").unwrap();
+        let dst_dir = base.join("out"); fs::create_dir_all(&dst_dir).unwrap();
+        // Old predictable partial name, as a file and as a planted symlink.
+        let planted = dst_dir.join("a.txt.astro-partial"); fs::write(&planted, b"keep me").unwrap();
+        let victim = base.join("victim.txt"); fs::write(&victim, b"victim").unwrap();
+        std::os::unix::fs::symlink(&victim, dst_dir.join(".a.txt.astro-partial")).unwrap();
+        let ctl = OpControl::new();
+        let errs = copy_pairs(&[(src, dst_dir.join("a.txt"))], &ctl, &|_| {});
+        assert!(errs.is_empty(), "{errs:?}");
+        assert_eq!(fs::read(dst_dir.join("a.txt")).unwrap(), b"data");
+        assert_eq!(fs::read(&planted).unwrap(), b"keep me", "pre-existing partial must survive");
+        assert_eq!(fs::read(&victim).unwrap(), b"victim", "must not write through planted symlink");
+        // No leftover partial of our own.
+        let leftovers: Vec<_> = fs::read_dir(&dst_dir).unwrap().flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(&format!("astro-partial-{}", std::process::id())))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+        let _ = fs::remove_dir_all(&base);
+    }
+    #[test]
+    fn symlink_task_never_deletes_existing_file() {
+        let base = tmp("linkdst");
+        let src = base.join("link");
+        std::os::unix::fs::symlink("target", &src).unwrap();
+        let dst = base.join("dst.txt"); fs::write(&dst, b"precious").unwrap();
+        let ctl = OpControl::new();
+        let errs = copy_pairs(&[(src, dst.clone())], &ctl, &|_| {});
+        assert!(!errs.is_empty());
+        assert_eq!(fs::read(&dst).unwrap(), b"precious");
+        let _ = fs::remove_dir_all(&base);
+    }
+    #[test]
+    fn symlinked_destination_folder_refused() {
+        let base = tmp("linkdir");
+        let src = base.join("src"); fs::create_dir_all(src.join("sub")).unwrap();
+        fs::write(src.join("sub/f.txt"), b"data").unwrap();
+        let elsewhere = base.join("elsewhere"); fs::create_dir_all(&elsewhere).unwrap();
+        let ctl = OpControl::new();
+        // Whole destination root is a symlink.
+        let dst_root = base.join("dstroot");
+        std::os::unix::fs::symlink(&elsewhere, &dst_root).unwrap();
+        let errs = copy_pairs(&[(src.clone(), dst_root)], &ctl, &|_| {});
+        assert!(!errs.is_empty(), "copy through symlinked root must be refused");
+        assert!(!elsewhere.join("sub/f.txt").exists());
+        // Intermediate subfolder is a symlink.
+        let dst = base.join("dst"); fs::create_dir_all(&dst).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, dst.join("sub")).unwrap();
+        let errs = copy_pairs(&[(src, dst)], &ctl, &|_| {});
+        assert!(!errs.is_empty(), "copy through symlinked subfolder must be refused");
+        assert!(!elsewhere.join("f.txt").exists(), "nothing may be written outside the destination");
+        let _ = fs::remove_dir_all(&base);
+    }
+    #[test]
+    fn move_refuses_existing_dst_incl_broken_symlink() {
+        let base = tmp("mvrefuse");
+        let src = base.join("src.txt"); fs::write(&src, b"new").unwrap();
+        let dst = base.join("dst.txt"); fs::write(&dst, b"old").unwrap();
+        let ctl = OpControl::new();
+        let report = move_pairs_report(&[(src.clone(), dst.clone())], &ctl, &|_| {});
+        assert!(!report.errors.is_empty() && report.pair_ok == vec![false]);
+        assert_eq!(fs::read(&src).unwrap(), b"new");
+        assert_eq!(fs::read(&dst).unwrap(), b"old");
+        let broken = base.join("broken.txt");
+        std::os::unix::fs::symlink(base.join("nowhere"), &broken).unwrap();
+        let report = move_pairs_report(&[(src.clone(), broken)], &ctl, &|_| {});
+        assert!(!report.errors.is_empty());
+        assert_eq!(fs::read(&src).unwrap(), b"new", "source kept when move refused");
+        let _ = fs::remove_dir_all(&base);
+    }
+    #[test]
+    fn per_pair_report_isolates_failures() {
+        let base = tmp("pairreport");
+        let a = base.join("a.txt"); fs::write(&a, b"a").unwrap();
+        let b = base.join("b.txt"); fs::write(&b, b"b").unwrap();
+        let dst_b = base.join("out-b.txt"); fs::write(&dst_b, b"old").unwrap();
+        let ctl = OpControl::new();
+        let report = copy_pairs_report(
+            &[(a, base.join("out-a.txt")), (b, dst_b)], &ctl, &|_| {});
+        assert_eq!(report.pair_ok, vec![true, false]);
+        assert_eq!(fs::read(base.join("out-a.txt")).unwrap(), b"a");
+        let _ = fs::remove_dir_all(&base);
+    }
+    #[test]
+    fn source_change_detected_before_delete() {
+        let base = tmp("srcchanged");
+        let src = base.join("src"); fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("f.txt"), b"before").unwrap();
+        let dst = base.join("dst");
+        let plan = plan_copy(&[(src.clone(), dst.clone())]).unwrap();
+        let snap = task_fingerprint(&plan.tasks);
+        assert!(verify_source_unchanged(&src, &dst, &snap).is_ok());
+        // Resized file.
+        fs::write(src.join("f.txt"), b"before-but-longer").unwrap();
+        assert!(verify_source_unchanged(&src, &dst, &snap).is_err());
+        // Added file.
+        fs::write(src.join("f.txt"), b"before").unwrap();
+        fs::write(src.join("extra.txt"), b"x").unwrap();
+        assert!(verify_source_unchanged(&src, &dst, &snap).is_err());
+        let _ = fs::remove_dir_all(&base);
+    }
+    #[test]
+    fn rename_noreplace_and_fsync_dir() {
+        let base = tmp("noreplace");
+        let a = base.join("a.txt"); fs::write(&a, b"a").unwrap();
+        let b = base.join("b.txt"); fs::write(&b, b"b").unwrap();
+        assert!(rename_noreplace(&a, &b).is_err());
+        assert_eq!(fs::read(&a).unwrap(), b"a");
+        assert_eq!(fs::read(&b).unwrap(), b"b");
+        let c = base.join("c.txt");
+        rename_noreplace(&a, &c).unwrap();
+        assert_eq!(fs::read(&c).unwrap(), b"a");
+        fsync_dir(&base); // must not panic / error path is best-effort
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cancelled_report_pair_not_ok() {
+        let base = tmp("cancelreport");
+        let src = base.join("a.txt"); fs::write(&src, b"x").unwrap();
+        let ctl = OpControl::new(); ctl.cancelled.store(true, Ordering::Relaxed);
+        let report = copy_pairs_report(&[(src, base.join("dst.txt"))], &ctl, &|_| {});
+        assert_eq!(report.pair_ok, vec![false]);
+        assert!(report.errors.iter().any(|e| e == "cancelled"));
         let _ = fs::remove_dir_all(&base);
     }
 

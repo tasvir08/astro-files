@@ -1,20 +1,21 @@
-# Astro Files 2.5.11
+# Astro Files 3.0.0
 
 An extremely fast, clean alternative file manager for Linux Mint.
 Native Rust desktop app (egui) — not a web page, no Electron, one small binary.
 
 Normal, familiar layout like Mint's Nemo / Windows Explorer — sidebar,
 toolbar, breadcrumbs, search, list/grid, right-click menus, status bar —
-with a subtle deep-space dark theme (dark charcoal/navy-black, starlight-blue
-accent, faint stars in the sidebar only) and a clean light theme if you prefer.
+with a subtle deep-space dark theme (darker neutral greys, silver accent,
+faint white stars in the sidebar only — no blue, no purple) and a clean
+grey light theme if you prefer.
 Small icon toolbar with tooltips — no big labeled buttons, no clutter text.
 
 ![Astro Files](screenshot-astro-v2.4.png)
 
 ## Install on Mint (easiest)
 
-1. Download `astro-files_2.5.11_amd64.deb`
-2. Double-click it and click **Install** (or: `sudo apt install ./astro-files_2.5.11_amd64.deb`)
+1. Download `astro-files_3.0.0_amd64.deb`
+2. Double-click it and click **Install** (or: `sudo apt install ./astro-files_3.0.0_amd64.deb`)
 3. Open **Astro Files** from your application menu.
 
 Alternative (no sudo): unzip `astro-files.zip`, then run `./install.sh`.
@@ -27,6 +28,19 @@ If needed: `sudo apt install libxkbcommon-x11-0 libxcb-xkb1 libgl1 libx11-6`
 The binary was built on Ubuntu 24.04, so it runs on current/newest Mint
 releases (glibc 2.39+). On much older Mint versions, build from source:
 install Rust from https://rustup.rs, then `cargo build --release`.
+
+## What's new in 3.0.0
+
+- Darker neutral-grey dark theme (silver accent, no blue/purple) and a
+  cleaner grey light theme; both WCAG-checked.
+- Short normal right-click menus; Compress submenu (ZIP / 7Z / TAR.GZ —
+  non-ZIP formats land next update, ZIP is created meanwhile).
+- Search centred in the toolbar (~340px, no layout shift).
+- Network + Connect to Server in the sidebar (SMB/SFTP/FTP/WebDAV via GVfs).
+- Preview is a right-side drawer (Space toggles); Quick Look removed.
+- Natural sort (file2 before file10).
+- Single instance: opening Astro Files again opens a tab in the
+  running window instead of a second window.
 
 ## What's new in 2.5.11
 

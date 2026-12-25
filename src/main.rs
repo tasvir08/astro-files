@@ -60,6 +60,22 @@ fn fixed_height_panel(top: bool, id: &'static str, height: f32) -> egui::TopBott
 
 /// Equal tab width (Nemo/Explorer style): tabs share the bar evenly,
 /// shrink when many, never stretch past 208px for a short label.
+/// Three-zone toolbar: nav+address left, search centred in the whole
+/// toolbar (~340px), actions right. Returns (search_w, address_w).
+/// Nav zone is 156px incl. spacing; address never below 160px, so on
+/// narrow windows search is as centred as space allows, never shifting.
+fn toolbar_layout(toolbar_w: f32) -> (f32, f32) {
+    let search_w = if toolbar_w >= 1100.0 {
+        340.0
+    } else if toolbar_w >= 900.0 {
+        (toolbar_w * 0.30).clamp(220.0, 340.0)
+    } else {
+        168.0
+    };
+    let address_w = ((toolbar_w - search_w) / 2.0 - 118.0).max(160.0);
+    (search_w, address_w)
+}
+
 fn tab_width(available: f32, count: usize) -> f32 {
     if count == 0 { return 208.0; }
     // Reserve 38px for the + button and 2px gaps between tabs.
@@ -96,42 +112,42 @@ fn rgb(r: u8, g: u8, b: u8) -> egui::Color32 {
 
 fn palette(dark: bool) -> Pal {
     if dark {
-        // v2.4 ui_ux_mastery tokens: deep-space blue-grey neutrals,
-        // one starlight-blue accent, no purple, no green-everywhere.
+        // 3.0: darker neutral GREY shading, cool simple space.
+        // No blue, no purple: silver-white accent on near-black greys.
         Pal {
-            bg: rgb(0x10, 0x14, 0x18),
-            panel: rgb(0x15, 0x1a, 0x20),
-            sidebar: rgb(0x13, 0x18, 0x1f),
-            surface: rgb(0x18, 0x1e, 0x25),
-            surface2: rgb(0x1e, 0x25, 0x2e),
-            border: rgb(0x33, 0x3f, 0x4c),
-            text: rgb(0xe7, 0xec, 0xf2),
-            muted: rgb(0xaa, 0xb4, 0xc0),
-            faint: rgb(0x93, 0x9c, 0xa6),
-            accent: rgb(0x6c, 0xb2, 0xe4),
-            accent_soft: rgb(0x9d, 0xc8, 0xec),
-            on_accent: rgb(0x0b, 0x1a, 0x26),
-            hover: rgb(0x24, 0x2d, 0x37),
-            selected: rgb(0x1d, 0x34, 0x48),
+            bg: rgb(0x0b, 0x0b, 0x0d),
+            panel: rgb(0x12, 0x12, 0x14),
+            sidebar: rgb(0x0f, 0x0f, 0x11),
+            surface: rgb(0x17, 0x17, 0x1a),
+            surface2: rgb(0x1e, 0x1e, 0x22),
+            border: rgb(0x2e, 0x2e, 0x33),
+            text: rgb(0xec, 0xec, 0xf0),
+            muted: rgb(0xa8, 0xa8, 0xb0),
+            faint: rgb(0x9a, 0x9a, 0xa2),
+            accent: rgb(0xd8, 0xd8, 0xde),
+            accent_soft: rgb(0xec, 0xec, 0xf0),
+            on_accent: rgb(0x11, 0x11, 0x14),
+            hover: rgb(0x20, 0x20, 0x26),
+            selected: rgb(0x2a, 0x2a, 0x30),
             danger: rgb(0xe0, 0x8a, 0x80),
         }
     } else {
-        // Full light theme: clean blue-grey, same accent family as dark.
+        // 3.0 light: own clean grey shading, charcoal accent, no blue.
         Pal {
-            bg: rgb(0xf4, 0xf6, 0xf8),
+            bg: rgb(0xf2, 0xf2, 0xf4),
             panel: rgb(0xff, 0xff, 0xff),
-            sidebar: rgb(0xee, 0xf1, 0xf5),
-            surface: rgb(0xf7, 0xf9, 0xfb),
-            surface2: rgb(0xe8, 0xed, 0xf2),
-            border: rgb(0xc3, 0xce, 0xdb),
-            text: rgb(0x1b, 0x24, 0x30),
-            muted: rgb(0x52, 0x60, 0x6e),
-            faint: rgb(0x5b, 0x67, 0x73),
-            accent: rgb(0x27, 0x69, 0xa3),
-            accent_soft: rgb(0x27, 0x69, 0xa3),
+            sidebar: rgb(0xe9, 0xe9, 0xec),
+            surface: rgb(0xf7, 0xf7, 0xf8),
+            surface2: rgb(0xe2, 0xe2, 0xe8),
+            border: rgb(0xd2, 0xd2, 0xd8),
+            text: rgb(0x1a, 0x1a, 0x1e),
+            muted: rgb(0x56, 0x56, 0x5c),
+            faint: rgb(0x63, 0x63, 0x69),
+            accent: rgb(0x3a, 0x3a, 0x42),
+            accent_soft: rgb(0x3a, 0x3a, 0x42),
             on_accent: rgb(0xff, 0xff, 0xff),
-            hover: rgb(0xdb, 0xe6, 0xf1),
-            selected: rgb(0xd7, 0xe8, 0xf7),
+            hover: rgb(0xec, 0xec, 0xf0),
+            selected: rgb(0xe2, 0xe2, 0xe8),
             danger: rgb(0xb9, 0x37, 0x2a),
         }
     }
@@ -219,6 +235,7 @@ struct Settings {
     sort_asc: bool,
     group: u8, // 0 none, 1 type, 2 date
     verify_copy: bool, // hash-verify after copy (background, off default: slow)
+    view_forced: bool, // --grid/--compact on the command line (not persisted)
 }
 
 impl Default for Settings {
@@ -234,6 +251,7 @@ impl Default for Settings {
             sort_asc: true,
             group: 0,
             verify_copy: false,
+            view_forced: false,
         }
     }
 }
@@ -312,6 +330,85 @@ fn save_settings(s: &Settings) {
     let _ = fs::write(path, text);
 }
 
+/// Per-folder view: grid/list, compact, and sort remembered per path
+/// (like Nemo/Explorer). Folders without an entry use the global default
+/// from settings.txt. Persisted to folder-views.txt, most recent last,
+/// capped so the file cannot grow without bound.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct FolderView {
+    grid: bool,
+    compact: bool,
+    sort_key: SortKey,
+    sort_asc: bool,
+}
+impl FolderView {
+    fn of(s: &Settings) -> Self {
+        FolderView { grid: s.grid, compact: s.compact, sort_key: s.sort_key, sort_asc: s.sort_asc }
+    }
+    fn apply(&self, s: &mut Settings) {
+        s.grid = self.grid;
+        s.compact = self.compact;
+        s.sort_key = self.sort_key;
+        s.sort_asc = self.sort_asc;
+    }
+    fn sort_str(&self) -> &'static str {
+        match self.sort_key {
+            SortKey::Name => "name",
+            SortKey::Size => "size",
+            SortKey::Modified => "modified",
+            SortKey::Type => "type",
+        }
+    }
+}
+const FOLDER_VIEWS_CAP: usize = 500;
+fn folder_views_path() -> PathBuf {
+    settings_path().parent().map(|p| p.join("folder-views.txt"))
+        .unwrap_or_else(|| PathBuf::from("folder-views.txt"))
+}
+/// Lines: grid<TAB>compact<TAB>sort<TAB>asc<TAB>path (path last; it may
+/// contain spaces but not tabs/newlines — such folders just don't persist).
+fn parse_folder_views(text: &str) -> Vec<(PathBuf, FolderView)> {
+    let mut out: Vec<(PathBuf, FolderView)> = Vec::new();
+    for line in text.lines() {
+        let mut it = line.splitn(5, '\t');
+        let (Some(g), Some(c), Some(sort), Some(asc), Some(path)) =
+            (it.next(), it.next(), it.next(), it.next(), it.next()) else { continue };
+        if path.is_empty() { continue; }
+        let view = FolderView {
+            grid: g == "1",
+            compact: c == "1",
+            sort_key: match sort {
+                "size" => SortKey::Size,
+                "modified" => SortKey::Modified,
+                "type" => SortKey::Type,
+                _ => SortKey::Name,
+            },
+            sort_asc: asc == "1",
+        };
+        upsert_folder_view(&mut out, PathBuf::from(path), view);
+    }
+    out
+}
+fn serialize_folder_views(views: &[(PathBuf, FolderView)]) -> String {
+    views.iter().map(|(p, v)| format!("{}\t{}\t{}\t{}\t{}\n",
+        v.grid as u8, v.compact as u8, v.sort_str(), v.sort_asc as u8, p.display())).collect()
+}
+fn upsert_folder_view(views: &mut Vec<(PathBuf, FolderView)>, path: PathBuf, view: FolderView) {
+    views.retain(|(p, _)| p != &path);
+    views.push((path, view));
+    if views.len() > FOLDER_VIEWS_CAP {
+        views.drain(..views.len() - FOLDER_VIEWS_CAP);
+    }
+}
+fn load_folder_views() -> Vec<(PathBuf, FolderView)> {
+    fs::read_to_string(folder_views_path()).map(|t| parse_folder_views(&t)).unwrap_or_default()
+}
+fn save_folder_views(views: &[(PathBuf, FolderView)]) {
+    let path = folder_views_path();
+    if let Some(parent) = path.parent() { let _ = fs::create_dir_all(parent); }
+    let _ = fs::write(path, serialize_folder_views(views));
+}
+
 // ---------------------------------------------------------------------------
 // Data model (metadata precomputed in the scan thread for speed)
 // ---------------------------------------------------------------------------
@@ -353,19 +450,19 @@ impl Cat {
     }
     fn color(self) -> egui::Color32 {
         match self {
-            Cat::Folder => rgb(0xd9, 0xa4, 0x41),
-            Cat::Image => rgb(0x3d, 0x9d, 0xb8),
-            Cat::Audio => rgb(0xe0, 0x6b, 0xa8),
-            Cat::Video => rgb(0xe0, 0x5a, 0x4e),
-            Cat::Archive => rgb(0xd9, 0x8a, 0x3d),
-            Cat::Pdf => rgb(0xd6, 0x45, 0x41),
-            Cat::Doc => rgb(0x4a, 0x90, 0xd9),
-            Cat::Sheet => rgb(0x3f, 0xa6, 0x5a),
-            Cat::Slides => rgb(0xe0, 0x7a, 0x3d),
-            Cat::Code => rgb(0x3d, 0xb8, 0xc9),
-            Cat::Exec => rgb(0x8a, 0x94, 0x9e),
-            Cat::Link => rgb(0x5a, 0xc9, 0xb8),
-            Cat::File => rgb(0x8a, 0x99, 0x8d),
+            Cat::Folder => rgb(0xc2, 0x9a, 0x5e),
+            Cat::Image => rgb(0x6f, 0x96, 0xa3),
+            Cat::Audio => rgb(0xc0, 0x7a, 0x9a),
+            Cat::Video => rgb(0xc9, 0x6a, 0x5e),
+            Cat::Archive => rgb(0xc0, 0x8a, 0x52),
+            Cat::Pdf => rgb(0xc6, 0x5a, 0x54),
+            Cat::Doc => rgb(0x7a, 0x8a, 0x9c),
+            Cat::Sheet => rgb(0x6a, 0x9a, 0x72),
+            Cat::Slides => rgb(0xc9, 0x7e, 0x52),
+            Cat::Code => rgb(0x6f, 0xa3, 0xa8),
+            Cat::Exec => rgb(0x8a, 0x8a, 0x92),
+            Cat::Link => rgb(0x7a, 0xa8, 0x9c),
+            Cat::File => rgb(0x8f, 0x8f, 0x96),
         }
     }
 }
@@ -414,6 +511,16 @@ enum Msg {
         undo: Option<Undo>,
         refresh: bool,
     },
+    /// Undo/redo finished. `inverse` is pushed to the opposite stack only
+    /// when the operation actually changed something; `restore` puts the
+    /// original entry back when nothing was done.
+    UndoDone {
+        label: String,
+        error: Option<String>,
+        redo: bool,
+        inverse: Option<Undo>,
+        restore: Option<Undo>,
+    },
     Thumb {
         path: PathBuf,
         img: Option<(usize, usize, Vec<u8>)>,
@@ -441,6 +548,7 @@ enum Msg {
     ArchiveListed { gen: u64, entries: Result<Vec<archive::ArchiveEntry>, String> },
     BenchmarkDone { text: String },
     Toast { label: String, error: bool },
+    NavigateTo(PathBuf),
     Pane2Scan { cwd: PathBuf, entries: Vec<Entry> },
     Duplicates { groups: Vec<tools::DupGroup> },
     Checksum { path: PathBuf, result: Result<(String, String), String> },
@@ -492,6 +600,67 @@ fn home_dir() -> PathBuf {
     std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/"))
+}
+
+/// GVfs FUSE mounts dir for this user (/run/user/$UID/gvfs).
+fn gvfs_dir() -> PathBuf {
+    let uid = unsafe { libc::getuid() };
+    PathBuf::from(format!("/run/user/{uid}/gvfs"))
+}
+
+/// Normalise a Connect-to-Server address; None = unsupported scheme.
+fn server_uri(text: &str) -> Option<String> {
+    let t = text.trim();
+    if t.is_empty() { return None; }
+    if let Some((scheme, rest)) = t.split_once("://") {
+        let scheme = scheme.to_ascii_lowercase();
+        if ["smb", "sftp", "ftp", "dav", "davs", "ssh", "nfs"].contains(&scheme.as_str())
+            && !rest.trim().is_empty() {
+            return Some(format!("{scheme}://{}", rest.trim()));
+        }
+        return None;
+    }
+    Some(format!("smb://{t}"))
+}
+
+// -- single instance -----------------------------------------------------
+fn open_request_path() -> PathBuf {
+    let cache = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from)
+        .unwrap_or_else(|| home_dir().join(".cache"));
+    cache.join("astro-files").join("open-request")
+}
+fn instance_lock_path() -> PathBuf {
+    let user = std::env::var("USER").unwrap_or_default();
+    let user: String = user.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
+    let user = if user.is_empty() { unsafe { libc::getuid() }.to_string() } else { user };
+    PathBuf::from(format!("/tmp/astro-files-{user}.lock"))
+}
+/// Try an exclusive non-blocking flock. Some(file) = we hold it (keep
+/// the file alive for the process lifetime); None = already held.
+fn try_lock(path: &Path) -> Option<fs::File> {
+    use std::os::unix::io::AsRawFd;
+    let file = fs::OpenOptions::new().create(true).write(true).open(path).ok()?;
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc == 0 { Some(file) } else { None }
+}
+enum Instance { Primary(Option<fs::File>), Secondary }
+/// Second launch hands its path to the running instance and exits.
+fn single_instance(start: &Path) -> Instance {
+    if std::env::var_os("ASTRO_ALLOW_MULTI").is_some() {
+        return Instance::Primary(None);
+    }
+    match try_lock(&instance_lock_path()) {
+        Some(file) => {
+            let _ = fs::remove_file(open_request_path()); // stale request
+            Instance::Primary(Some(file))
+        }
+        None => {
+            let req = open_request_path();
+            if let Some(parent) = req.parent() { let _ = fs::create_dir_all(parent); }
+            let _ = fs::write(&req, start.display().to_string());
+            Instance::Secondary
+        }
+    }
 }
 
 fn ext_lower(path: &Path) -> String {
@@ -618,6 +787,41 @@ fn scan_dir(path: &Path, offset_secs: i64) -> Result<Vec<Entry>, String> {
     Ok(out)
 }
 
+/// Natural name order: file2 < file10 (digit runs compare by value).
+/// Allocation-free; equal values fall back to plain order (file02/file2).
+fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let (mut ai, mut bi) = (a.char_indices().peekable(), b.char_indices().peekable());
+    loop {
+        match (ai.peek().copied(), bi.peek().copied()) {
+            (None, None) => return a.cmp(b),
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some((_, ca)), Some((_, cb))) => {
+                if ca.is_ascii_digit() && cb.is_ascii_digit() {
+                    fn run<'a>(it: &mut std::iter::Peekable<std::str::CharIndices<'a>>, s: &'a str) -> &'a str {
+                        let start = it.peek().map(|(i, _)| *i).unwrap_or(s.len());
+                        let mut end = start;
+                        while let Some((i, c)) = it.peek().copied() {
+                            if !c.is_ascii_digit() { break; }
+                            end = i + c.len_utf8();
+                            it.next();
+                        }
+                        &s[start..end]
+                    }
+                    let (ra, rb) = (run(&mut ai, a), run(&mut bi, b));
+                    let (ta, tb) = (ra.trim_start_matches('0'), rb.trim_start_matches('0'));
+                    let ord = ta.len().cmp(&tb.len()).then_with(|| ta.cmp(tb));
+                    if ord != Ordering::Equal { return ord; }
+                } else {
+                    if ca != cb { return ca.cmp(&cb); }
+                    ai.next(); bi.next();
+                }
+            }
+        }
+    }
+}
+
 fn sort_entries(entries: &mut [Entry], key: SortKey, ascending: bool, folders_first: bool) {
     // No allocations in the comparator: name_lower is precomputed.
     entries.sort_unstable_by(|a, b| {
@@ -629,10 +833,10 @@ fn sort_entries(entries: &mut [Entry], key: SortKey, ascending: bool, folders_fi
             };
         }
         let ord = match key {
-            SortKey::Name => a.name_lower.cmp(&b.name_lower),
-            SortKey::Size => a.size.cmp(&b.size).then_with(|| a.name_lower.cmp(&b.name_lower)),
-            SortKey::Modified => a.modified.cmp(&b.modified).then_with(|| a.name_lower.cmp(&b.name_lower)),
-            SortKey::Type => a.kind.cmp(&b.kind).then_with(|| a.name_lower.cmp(&b.name_lower)),
+            SortKey::Name => natural_cmp(&a.name_lower, &b.name_lower),
+            SortKey::Size => a.size.cmp(&b.size).then_with(|| natural_cmp(&a.name_lower, &b.name_lower)),
+            SortKey::Modified => a.modified.cmp(&b.modified).then_with(|| natural_cmp(&a.name_lower, &b.name_lower)),
+            SortKey::Type => a.kind.cmp(&b.kind).then_with(|| natural_cmp(&a.name_lower, &b.name_lower)),
         };
         if ascending {
             ord
@@ -770,13 +974,14 @@ fn trash_paths(paths: &[PathBuf]) -> Result<(), String> {
             .unwrap_or_else(|| "file".to_string());
         let mut dest = files_dir.join(&base);
         let mut n = 1;
-        while dest.exists()
+        while dest.symlink_metadata().is_ok()
             || info_dir
                 .join(format!(
                     "{}.trashinfo",
                     dest.file_name().unwrap().to_string_lossy()
                 ))
-                .exists()
+                .symlink_metadata()
+                .is_ok()
         {
             dest = files_dir.join(format!("{base}.{n}"));
             n += 1;
@@ -816,6 +1021,10 @@ fn total_size(path: &Path) -> u64 {
 }
 
 /// Copy with byte progress. `done`/`total` drive a 0..1 fraction callback.
+/// No-overwrite throughout: files are created with create_new, symlinks
+/// are recreated as symlinks, special files (fifo/device/socket) are
+/// refused rather than opened. Each file is fsynced before returning so
+/// a move fallback can delete the source safely.
 fn copy_recursive_progress(
     src: &Path,
     dst: &Path,
@@ -828,15 +1037,30 @@ fn copy_recursive_progress(
         let target = fs::read_link(src).map_err(|e| e.to_string())?;
         std::os::unix::fs::symlink(&target, dst).map_err(|e| e.to_string())?;
     } else if meta.is_dir() {
-        fs::create_dir_all(dst).map_err(|e| e.to_string())?;
+        match fs::create_dir(dst) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                // Accept only a real directory, never a symlink to one.
+                let m = fs::symlink_metadata(dst).map_err(|e| e.to_string())?;
+                if !m.is_dir() || m.file_type().is_symlink() {
+                    return Err(format!("{} already exists; refusing to overwrite", dst.display()));
+                }
+            }
+            Err(e) => return Err(e.to_string()),
+        }
         for item in fs::read_dir(src).map_err(|e| e.to_string())? {
             let item = item.map_err(|e| e.to_string())?;
             copy_recursive_progress(&item.path(), &dst.join(item.file_name()), done, total, progress)?;
         }
-        let _ = fs::set_permissions(dst, meta.permissions());
-    } else {
+        let _ = fs::set_permissions(dst, fs::Permissions::from_mode(meta.permissions().mode() & 0o777));
+        engine::fsync_dir(dst);
+    } else if meta.is_file() {
         let mut input = fs::File::open(src).map_err(|e| e.to_string())?;
-        let mut output = fs::File::create(dst).map_err(|e| e.to_string())?;
+        let mut output = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(dst)
+            .map_err(|e| format!("{}: {e}", dst.display()))?;
         let mut buf = vec![0u8; 256 * 1024];
         loop {
             let n = input.read(&mut buf).map_err(|e| e.to_string())?;
@@ -849,7 +1073,15 @@ fn copy_recursive_progress(
                 progress((*done as f32 / total as f32).min(1.0));
             }
         }
-        let _ = fs::set_permissions(dst, meta.permissions());
+        // Source changed during copy: refuse, so a move keeps the source.
+        let now = input.metadata().map_err(|e| e.to_string())?;
+        if now.len() != meta.len() || now.modified().ok() != meta.modified().ok() {
+            return Err(format!("{} changed during copy; copy discarded", src.display()));
+        }
+        let _ = output.set_permissions(fs::Permissions::from_mode(meta.permissions().mode() & 0o777));
+        output.sync_all().map_err(|e| e.to_string())?;
+    } else {
+        return Err(format!("{}: special file, refusing to copy", src.display()));
     }
     Ok(())
 }
@@ -859,13 +1091,29 @@ fn copy_recursive(src: &Path, dst: &Path) -> Result<(), String> {
     copy_recursive_progress(src, dst, &mut done, 0, &|_| {})
 }
 
+/// Move one item, never overwriting. Same-filesystem rename first; the
+/// copy+delete fallback runs ONLY on EXDEV (cross-filesystem) — any other
+/// rename failure is reported, not papered over by merging into the
+/// destination and deleting the source.
 fn move_path(src: &Path, dst: &Path) -> Result<(), String> {
+    if dst.symlink_metadata().is_ok() {
+        return Err(format!("{} already exists; refusing to overwrite", dst.display()));
+    }
     match fs::rename(src, dst) {
-        Ok(()) => Ok(()),
-        Err(_) => {
-            copy_recursive(src, dst)?;
-            remove_path(src)
+        Ok(()) => {
+            if let Some(p) = src.parent() { engine::fsync_dir(p); }
+            if let Some(p) = dst.parent() { engine::fsync_dir(p); }
+            Ok(())
         }
+        Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
+            copy_recursive(src, dst)
+                .map_err(|e| format!("{e} (incomplete copy kept at {})", dst.display()))?;
+            if let Some(p) = dst.parent() { engine::fsync_dir(p); }
+            remove_path(src)?;
+            if let Some(p) = src.parent() { engine::fsync_dir(p); }
+            Ok(())
+        }
+        Err(e) => Err(format!("{}: could not move ({e})", src.display())),
     }
 }
 
@@ -880,8 +1128,10 @@ fn remove_path(p: &Path) -> Result<(), String> {
 
 /// Pick a non-clashing "name (copy)", "name (copy 2)" destination.
 fn unique_dest(dir: &Path, name: &str) -> PathBuf {
+    // symlink_metadata, not exists(): a broken symlink still occupies
+    // the name and must not be handed out as a free destination.
     let first = dir.join(name);
-    if !first.exists() {
+    if first.symlink_metadata().is_err() {
         return first;
     }
     let (stem, ext) = match name.rfind('.') {
@@ -889,16 +1139,157 @@ fn unique_dest(dir: &Path, name: &str) -> PathBuf {
         _ => (name, ""),
     };
     let cand = dir.join(format!("{stem} (copy){ext}"));
-    if !cand.exists() {
+    if cand.symlink_metadata().is_err() {
         return cand;
     }
     for n in 2..10_000 {
         let cand = dir.join(format!("{stem} (copy {n}){ext}"));
-        if !cand.exists() {
+        if cand.symlink_metadata().is_err() {
             return cand;
         }
     }
     dir.join(format!("{stem} (copy {}){ext}", std::process::id()))
+}
+
+/// Create a new empty file, refusing if anything (including a broken
+/// symlink) already occupies the name. Never truncates, never writes
+/// through a symlink.
+fn create_new_file(path: &Path) -> Result<(), String> {
+    if path.symlink_metadata().is_ok() {
+        return Err(format!("{} already exists", path.display()));
+    }
+    fs::OpenOptions::new().write(true).create_new(true).open(path)
+        .map(|_| ()).map_err(|e| e.to_string())
+}
+
+/// Move an existing destination aside before a replace-paste. On failure
+/// the destination is left exactly as it was — never deleted as a
+/// fallback — and the caller skips that item.
+fn prepare_replace(dest_dir: &Path, dst: &Path, name: &str) -> Result<PathBuf, String> {
+    let backup = unique_dest(dest_dir, &format!(".{name}.astro-backup"));
+    fs::rename(dst, &backup)
+        .map(|()| backup)
+        .map_err(|e| format!("{name}: could not set existing item aside ({e}); item skipped, nothing changed"))
+}
+
+/// Settle replace backups, one item at a time from that item's own
+/// result: success deletes the backup; failure/cancel restores it.
+/// A partial new item at `dst` is renamed aside (kept, as
+/// `.{name}.astro-incomplete`), never deleted, before restoring.
+/// If restoring is impossible the backup is kept and its path reported.
+fn settle_backups(backups: Vec<(PathBuf, PathBuf, bool)>) -> Vec<String> {
+    let mut errors = Vec::new();
+    for (backup, dst, ok) in backups {
+        if ok {
+            if let Err(e) = remove_path(&backup) {
+                errors.push(format!("old copy kept at {} (could not delete: {e})", backup.display()));
+            }
+            continue;
+        }
+        if dst.symlink_metadata().is_ok() {
+            let name = dst.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "item".into());
+            let aside = unique_dest(dst.parent().unwrap_or(Path::new("/")), &format!(".{name}.astro-incomplete"));
+            if let Err(e) = fs::rename(&dst, &aside) {
+                errors.push(format!(
+                    "could not restore {} ({e}); original kept at {}, incomplete copy at {}",
+                    dst.display(), backup.display(), dst.display()));
+                continue;
+            }
+            errors.push(format!("incomplete copy kept at {}", aside.display()));
+        }
+        if let Err(e) = fs::rename(&backup, &dst) {
+            errors.push(format!("could not restore {} ({e}); original kept at {}", dst.display(), backup.display()));
+        }
+    }
+    errors
+}
+
+/// Execute an undo/redo entry with a strict no-overwrite rule: every
+/// target is validated with symlink_metadata (broken symlinks count as
+/// occupying the name) before anything moves. Returns the result and
+/// the inverse entry for whatever actually changed — `None` when
+/// nothing changed, so the caller can restore the original entry
+/// instead of pushing an inverse for work that never happened.
+fn execute_undo(undo: &Undo) -> (Result<(), String>, Option<Undo>) {
+    match undo {
+        Undo::Rename { from, to } => {
+            if to.symlink_metadata().is_err() {
+                return (Err(format!("{} no longer exists", to.display())), None);
+            }
+            if from.symlink_metadata().is_ok() {
+                return (Err(format!("{} already exists; refusing to overwrite", from.display())), None);
+            }
+            match fs::rename(to, from) {
+                Ok(()) => (Ok(()), Some(Undo::Rename { from: to.clone(), to: from.clone() })),
+                Err(e) => (Err(e.to_string()), None),
+            }
+        }
+        Undo::Move { pairs } => {
+            // Validate all first: no partial undo because item 3 collides.
+            for (orig, cur) in pairs {
+                if cur.symlink_metadata().is_err() {
+                    return (Err(format!("{} no longer exists", cur.display())), None);
+                }
+                if orig.symlink_metadata().is_ok() {
+                    return (Err(format!("{} already exists; refusing to overwrite", orig.display())), None);
+                }
+            }
+            let mut done: Vec<(PathBuf, PathBuf)> = Vec::new();
+            let mut result = Ok(());
+            for (orig, cur) in pairs.iter().rev() {
+                match move_path(cur, orig) {
+                    Ok(()) => done.push((orig.clone(), cur.clone())),
+                    Err(e) => { result = Err(e); break; }
+                }
+            }
+            let inverse = if done.is_empty() { None } else {
+                Some(Undo::Move { pairs: done.iter().map(|(a, b)| (b.clone(), a.clone())).collect() })
+            };
+            (result, inverse)
+        }
+        Undo::Created { paths } => {
+            for p in paths {
+                if p.symlink_metadata().is_err() {
+                    return (Err(format!("{} no longer exists", p.display())), None);
+                }
+            }
+            let mut done = Vec::new();
+            let mut result = Ok(());
+            for p in paths {
+                match trash_paths(std::slice::from_ref(p)) {
+                    Ok(()) => done.push(p.clone()),
+                    Err(e) => { result = Err(e); break; }
+                }
+            }
+            let inverse = if done.is_empty() { None } else { Some(Undo::Trash { originals: done }) };
+            (result, inverse)
+        }
+        Undo::Trash { originals } => {
+            let (restored, errors) = extras::restore_by_originals_report(originals);
+            let inverse = if restored.is_empty() { None } else { Some(Undo::Created { paths: restored }) };
+            if errors.is_empty() { (Ok(()), inverse) } else { (Err(errors.join("; ")), inverse) }
+        }
+        Undo::BulkRename { pairs } => {
+            let currents: HashSet<&Path> = pairs.iter().map(|(_, b)| b.as_path()).collect();
+            for (orig, cur) in pairs {
+                if cur.symlink_metadata().is_err() {
+                    return (Err(format!("{} no longer exists", cur.display())), None);
+                }
+                if orig.symlink_metadata().is_ok() && !currents.contains(orig.as_path()) {
+                    return (Err(format!("{} already exists; refusing to overwrite", orig.display())), None);
+                }
+            }
+            let plan: Vec<(PathBuf, PathBuf, Option<String>)> =
+                pairs.iter().map(|(a, b)| (b.clone(), a.clone(), None)).collect();
+            match extras::bulk_rename_execute(&plan) {
+                Ok(_) => (Ok(()), Some(Undo::BulkRename {
+                    pairs: pairs.iter().map(|(a, b)| (b.clone(), a.clone())).collect(),
+                })),
+                // bulk_rename_execute rolls back, so nothing changed.
+                Err(e) => (Err(e), None),
+            }
+        }
+    }
 }
 
 /// Apps that declare they can open this file's type (from .desktop
@@ -1284,7 +1675,7 @@ fn draw_badge(painter: &egui::Painter, rect: egui::Rect, cat: Cat, dark: bool) {
         let w = rect.width(); let h = rect.height();
         let page = egui::Rect::from_center_size(
             rect.center(), egui::vec2(w * 0.58, h * 0.76));
-        let page_fill = if dark { rgb(0x26, 0x30, 0x3b) } else { rgb(0xff, 0xff, 0xff) };
+        let page_fill = if dark { rgb(0x23, 0x23, 0x27) } else { rgb(0xff, 0xff, 0xff) };
         painter.rect_filled(page, 3.0, page_fill);
         painter.rect_stroke(page, 3.0, egui::Stroke::new(1.0_f32,
             egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 170)));
@@ -1331,6 +1722,19 @@ enum Dialog {
     SecureDelete { paths: Vec<PathBuf> },
     UndoHistory,
     OpenWith { path: PathBuf, apps: Vec<(String, String)> },
+    ConnectServer { text: String },
+    Compress {
+        paths: Vec<PathBuf>,
+        dest_dir: PathBuf,
+        name: String,
+        format: u8,
+        level: u8,
+        password: String,
+        confirm: String,
+        show_password: bool,
+        split: bool,
+        split_mb: String,
+    },
 }
 
 #[derive(Clone)]
@@ -1403,6 +1807,96 @@ impl PaneState {
     }
 }
 
+/// Rubber-band (drag-on-empty-space) selection geometry, captured from
+/// the scroll area each frame so the next frame's pointer handling can
+/// map screen points to display positions without per-item widgets.
+#[derive(Clone)]
+struct RubberGeom {
+    viewport: egui::Rect,
+    offset_y: f32,
+    grid: bool,
+    row_h: f32,   // list row height, or grid cell height
+    cell_w: f32,  // grid only
+    cols: usize,  // grid only (1 for list)
+    total_rows: usize,
+    /// List with grouping: row index -> display position (None = header).
+    row_map: Option<Vec<Option<usize>>>,
+}
+struct RubberDrag {
+    start: egui::Pos2,
+    base: HashSet<PathBuf>,
+    additive: bool,
+    moved: bool,
+}
+
+/// Display positions whose item rect intersects the band (screen coords).
+fn rubber_positions(geom: &RubberGeom, band: egui::Rect, display_len: usize) -> Vec<usize> {
+    let x0 = band.left() - geom.viewport.left();
+    let x1 = band.right() - geom.viewport.left();
+    let y0 = band.top() - geom.viewport.top() + geom.offset_y;
+    let y1 = band.bottom() - geom.viewport.top() + geom.offset_y;
+    if geom.row_h <= 0.0 || y1 < 0.0 { return Vec::new(); }
+    let row_first = (y0.max(0.0) / geom.row_h).floor() as usize;
+    // Band edge exactly on a row boundary does not select the next row.
+    let row_last = (((y1 - 0.01).max(0.0) / geom.row_h).floor() as usize).min(geom.total_rows.saturating_sub(1));
+    let mut out = Vec::new();
+    if row_first > row_last || geom.total_rows == 0 { return out; }
+    if !geom.grid {
+        if x1 < 0.0 || x0 > geom.viewport.width() { return out; }
+        for row in row_first..=row_last {
+            let pos = match &geom.row_map {
+                Some(map) => map.get(row).copied().flatten(),
+                None => Some(row),
+            };
+            if let Some(pos) = pos {
+                if pos < display_len { out.push(pos); }
+            }
+        }
+    } else {
+        if geom.cell_w <= 0.0 || geom.cols == 0 { return out; }
+        let col_first = (x0.max(0.0) / geom.cell_w).floor() as usize;
+        let col_last = (((x1 - 0.01).max(0.0) / geom.cell_w).floor() as usize).min(geom.cols - 1);
+        if col_first > col_last { return out; }
+        for row in row_first..=row_last {
+            for col in col_first..=col_last {
+                // Skip cells the band only touches in the 6px gap.
+                let cell_x = col as f32 * geom.cell_w;
+                let cell_y = row as f32 * geom.row_h;
+                if x1 < cell_x || x0 > cell_x + geom.cell_w - 6.0
+                    || y1 < cell_y || y0 > cell_y + geom.row_h - 6.0 { continue; }
+                let pos = row * geom.cols + col;
+                if pos < display_len { out.push(pos); }
+            }
+        }
+    }
+    out
+}
+
+/// True when a press at `pos` lands on an item (so it belongs to
+/// click/drag-and-drop, not rubber-band). Empty space below the last
+/// row, grid gaps, and group headers return false.
+fn rubber_origin_on_item(geom: &RubberGeom, pos: egui::Pos2, display_len: usize) -> bool {
+    if !geom.viewport.contains(pos) { return true; }
+    // Scrollbar strip on the right edge.
+    if pos.x > geom.viewport.right() - 14.0 { return true; }
+    let x = pos.x - geom.viewport.left();
+    let y = pos.y - geom.viewport.top() + geom.offset_y;
+    if y < 0.0 || geom.row_h <= 0.0 { return false; }
+    let row = (y / geom.row_h).floor() as usize;
+    if row >= geom.total_rows { return false; }
+    if !geom.grid {
+        return match &geom.row_map {
+            Some(map) => map.get(row).copied().flatten().is_some(),
+            None => row < display_len,
+        };
+    }
+    if geom.cell_w <= 0.0 || geom.cols == 0 { return false; }
+    let col = (x / geom.cell_w).floor() as usize;
+    if col >= geom.cols { return false; }
+    let in_gap = x % geom.cell_w > geom.cell_w - 6.0 || y % geom.row_h > geom.row_h - 6.0;
+    !in_gap && row * geom.cols + col < display_len
+}
+
 struct App {
     settings: Settings,
     theme_applied_dark: Option<bool>,
@@ -1462,6 +1956,7 @@ struct App {
     op_detail: String,
     op_snap: Option<engine::ProgressSnap>,
     op_title: String,
+    op_started: Option<Instant>,
     index: search_index::SharedIndex,
     index_count: usize,
     search_global: bool,
@@ -1477,10 +1972,7 @@ struct App {
     pane2: PaneState,
     active_pane: u8,
     palette: Option<(String, usize)>,
-    quicklook: Option<usize>,
-    /// Cached Quick Look archive listing (path, lines) — listing an
-    /// archive opens/parses it, never do that per frame.
-    quicklook_archive: Option<(PathBuf, Result<Vec<String>, String>)>,
+    open_req_last_check: Instant,
     pinned: HashSet<PathBuf>,
     closed_tabs: Vec<PathBuf>,
     archive_cache: Option<(PathBuf, Vec<archive::ArchiveEntry>)>,
@@ -1490,6 +1982,12 @@ struct App {
     default_fm_cache: Option<String>,
     grid_cols: usize,
     session_restored: bool,
+    default_view: FolderView,
+    folder_views: Vec<(PathBuf, FolderView)>,
+    rubber: Option<RubberDrag>,
+    rubber_geom: Option<RubberGeom>,
+    rubber_band: Option<egui::Rect>,
+    rubber_just_finished: bool,
 }
 
 impl App {
@@ -1514,6 +2012,8 @@ impl App {
                 }
             });
         }
+        let default_view = FolderView::of(&settings);
+        let view_forced = settings.view_forced;
         let mut app = App {
             settings,
             theme_applied_dark: None,
@@ -1577,6 +2077,7 @@ impl App {
             op_detail: String::new(),
             op_snap: None,
             op_title: String::new(),
+            op_started: None,
             index: search_index::shared(),
             index_count: 0,
             search_global: false,
@@ -1592,8 +2093,7 @@ impl App {
             pane2: PaneState::new(home.clone()),
             active_pane: 0,
             palette: None,
-            quicklook: None,
-            quicklook_archive: None,
+            open_req_last_check: Instant::now(),
             pinned: HashSet::new(),
             closed_tabs: Vec::new(),
             archive_cache: None,
@@ -1603,6 +2103,12 @@ impl App {
             default_fm_cache: None,
             grid_cols: 1,
             session_restored: false,
+            default_view,
+            folder_views: load_folder_views(),
+            rubber: None,
+            rubber_geom: None,
+            rubber_band: None,
+            rubber_just_finished: false,
         };
         // Instant search index: cache load + background rebuild, never blocks UI.
         {
@@ -1612,9 +2118,41 @@ impl App {
                 let _ = tx.send(Msg::IndexReady { count, ms });
             });
         }
+        if !view_forced {
+            app.apply_folder_view();
+        }
         app.refresh_git();
         app.start_scan();
         app
+    }
+
+    /// Apply the remembered view for the current folder (or the global
+    /// default when this folder has none).
+    fn apply_folder_view(&mut self) {
+        if parse_archive_loc(&self.cwd).is_some() {
+            self.default_view.apply(&mut self.settings);
+            return;
+        }
+        match self.folder_views.iter().find(|(p, _)| p == &self.cwd) {
+            Some((_, v)) => { let v = *v; v.apply(&mut self.settings); }
+            None => self.default_view.apply(&mut self.settings),
+        }
+    }
+
+    /// Remember the current grid/compact/sort for this folder only.
+    fn record_folder_view(&mut self) {
+        if parse_archive_loc(&self.cwd).is_some() { return; }
+        let view = FolderView::of(&self.settings);
+        upsert_folder_view(&mut self.folder_views, self.cwd.clone(), view);
+        save_folder_views(&self.folder_views);
+    }
+
+    /// Persist global settings. The view fields written are the global
+    /// default, not the current folder's remembered view.
+    fn save_settings_now(&self) {
+        let mut s = self.settings.clone();
+        self.default_view.apply(&mut s);
+        save_settings(&s);
     }
 
     fn pal(&self) -> Pal {
@@ -1943,6 +2481,7 @@ impl App {
                     self.op_detail.clear();
                     self.op_snap = None;
                     self.op_title.clear();
+                    self.op_started = None;
                     if let Some(conflicts_str) = label.strip_prefix("__overwrite__") {
                         // Paste worker found conflicts: ask, then re-run.
                         let conflicts: Vec<String> =
@@ -1986,8 +2525,30 @@ impl App {
                         if self.dual { self.scan_pane2(); }
                     }
                 }
+                Msg::UndoDone { label, error, redo, inverse, restore } => {
+                    match error {
+                        None => self.toast(label, ToastKind::Ok),
+                        Some(e) => self.toast(format!("{label}: {e}"), ToastKind::Error),
+                    }
+                    // Inverse only after success (or partial success, for
+                    // the part that changed); otherwise the original
+                    // entry goes back so it can be retried.
+                    if let Some(inv) = inverse {
+                        let stack = if redo { &mut self.undo_stack } else { &mut self.redo_stack };
+                        stack.push(inv);
+                        if stack.len() > 20 { stack.remove(0); }
+                    } else if let Some(orig) = restore {
+                        let stack = if redo { &mut self.redo_stack } else { &mut self.undo_stack };
+                        stack.push(orig);
+                    }
+                    self.start_scan();
+                    if self.dual { self.scan_pane2(); }
+                }
                 Msg::Toast { label, error } => {
                     self.toast(label, if error { ToastKind::Error } else { ToastKind::Ok });
+                }
+                Msg::NavigateTo(path) => {
+                    if path.is_dir() { self.navigate(path, true); }
                 }
                 Msg::Thumb { path, img } => {
                     self.thumb_active = self.thumb_active.saturating_sub(1);
@@ -2214,7 +2775,7 @@ impl App {
                 let gb = if group == 1 { extras::group_label(b.cat, b.is_dir) } else { extras::date_group(b.modified) };
                 // Folders/Today first via fixed ordering weight
                 let w = |g: &str| match g { "Folders" => 0, "Today" => 0, "Yesterday" => 1, "This week" => 2, "This month" => 3, "Older" => 9, _ => 5 };
-                w(ga).cmp(&w(gb)).then(ga.cmp(gb)).then(a.name_lower.cmp(&b.name_lower))
+                w(ga).cmp(&w(gb)).then(ga.cmp(gb)).then_with(|| natural_cmp(&a.name_lower, &b.name_lower))
             });
             self.refilter();
             return;
@@ -2246,6 +2807,8 @@ impl App {
     }
 
     fn clear_selection(&mut self) {
+        self.rubber = None;
+        self.rubber_band = None;
         self.selected.clear();
         self.anchor = None;
         self.sel_count = 0;
@@ -2285,6 +2848,7 @@ impl App {
             self.status.clear();
             self.sync_tab();
             self.watch_fingerprint = None;
+            self.apply_folder_view();
             self.start_scan();
             return;
         }
@@ -2315,6 +2879,7 @@ impl App {
         self.status.clear();
         self.sync_tab();
         self.watch_fingerprint = None;
+        self.apply_folder_view();
         self.refresh_git();
         self.start_scan();
         self.save_session_now();
@@ -2333,6 +2898,7 @@ impl App {
         self.status.clear();
         self.sync_tab();
         self.watch_fingerprint = None;
+        self.apply_folder_view();
         self.refresh_git();
         self.start_scan();
         self.save_session_now();
@@ -2514,6 +3080,7 @@ impl App {
         self.op_frac = Some(0.0);
         self.op_snap = None;
         self.op_title = "Copying / moving…".to_string();
+        self.op_started = Some(Instant::now());
         std::thread::spawn(move || {
             let (paths, cut) = match explicit {
                 Some(v) => v,
@@ -2550,7 +3117,7 @@ impl App {
             }
             let mut pairs: Vec<(PathBuf, PathBuf)> = Vec::new();
             let mut errors: Vec<String> = Vec::new();
-            let mut backups: Vec<(PathBuf, PathBuf)> = Vec::new(); // (backup, dst)
+            let mut backups: Vec<(PathBuf, PathBuf, usize)> = Vec::new(); // (backup, dst, pair index)
             let mut skipped = 0usize;
             for src in &paths {
                 let name = src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file".to_string());
@@ -2561,20 +3128,28 @@ impl App {
                     continue;
                 }
                 let mut dst = dest_dir.join(&name);
-                if dst.exists() || dst.symlink_metadata().is_ok() {
+                if dst.symlink_metadata().is_ok() {
                     if same_dir && !cut {
                         dst = unique_dest(&dest_dir, &name);
                     } else {
                         match mode {
                             2 => { skipped += 1; continue; }
                             3 => { dst = unique_dest(&dest_dir, &name); }
-                            _ => {
-                                // Replace safely: rename old aside, delete on success.
-                                let b = unique_dest(&dest_dir, &format!(".{name}.astro-backup"));
-                                match fs::rename(&dst, &b) {
-                                    Ok(()) => backups.push((b, dst.clone())),
-                                    Err(_) => { let _ = remove_path(&dst); }
+                            1 => {
+                                // Replace safely: rename old aside first.
+                                // If that fails, skip the item and leave
+                                // the existing file exactly as it was.
+                                match prepare_replace(&dest_dir, &dst, &name) {
+                                    Ok(b) => backups.push((b, dst.clone(), pairs.len())),
+                                    Err(e) => { errors.push(e); continue; }
                                 }
+                            }
+                            // mode 0 = ask first; a conflict appearing
+                            // after the check is never silently replaced.
+                            _ => {
+                                errors.push(format!("{name}: already exists; skipped"));
+                                skipped += 1;
+                                continue;
                             }
                         }
                     }
@@ -2582,6 +3157,9 @@ impl App {
                 pairs.push((src.clone(), dst));
             }
             if pairs.is_empty() {
+                // No item will run, so every backup goes straight back.
+                errors.extend(settle_backups(
+                    backups.into_iter().map(|(b, d, _)| (b, d, false)).collect()));
                 let _ = tx.send(Msg::OpDone {
                     label: if skipped > 0 { format!("Skipped {skipped} existing item(s)") } else { "Nothing to paste".to_string() },
                     error: if errors.is_empty() { None } else { Some(errors.join("; ")) },
@@ -2601,11 +3179,13 @@ impl App {
                     snap: Some(snap),
                 });
             };
-            let mut errs = if cut {
-                engine::move_pairs(&pairs, &ctl, &progress)
+            let report = if cut {
+                engine::move_pairs_report(&pairs, &ctl, &progress)
             } else {
-                engine::copy_pairs(&pairs, &ctl, &progress)
+                engine::copy_pairs_report(&pairs, &ctl, &progress)
             };
+            let pair_ok = report.pair_ok;
+            let mut errs = report.errors;
             let cancelled = errs.iter().any(|e| e == "cancelled");
             errs.retain(|e| e != "cancelled");
             // No hash-verify here by default: it re-read every byte and
@@ -2613,17 +3193,16 @@ impl App {
             // The engine already size-verifies each file before rename.
             // Optional verify (Settings) runs in background AFTER OpDone.
             errors.extend(errs);
-            // Backups: delete on success, restore on failure/cancel where dst missing.
-            for (b, dst) in &backups {
-                if errors.is_empty() && !cancelled {
-                    let _ = remove_path(b);
-                } else if !dst.exists() {
-                    let _ = fs::rename(b, dst);
-                } else {
-                    let _ = remove_path(b);
-                }
-            }
-            let done = pairs.len();
+            // Settle each replace backup from its own item's result: one
+            // item failing (or a cancel) must not delete another item's
+            // backup, nor the backup of an item that only partly landed.
+            errors.extend(settle_backups(backups.into_iter()
+                .map(|(b, d, i)| (b, d, pair_ok.get(i).copied().unwrap_or(false)))
+                .collect()));
+            let ok_pairs: Vec<(PathBuf, PathBuf)> = pairs.iter().enumerate()
+                .filter(|(i, _)| pair_ok.get(*i).copied().unwrap_or(false))
+                .map(|(_, p)| p.clone()).collect();
+            let done = ok_pairs.len();
             let _ = tx.send(Msg::OpDone {
                 label: if cancelled {
                     format!("{verb} cancelled")
@@ -2633,13 +3212,14 @@ impl App {
                     format!("{} {done} item(s) into {}", if cut { "Moved" } else { "Pasted" }, dest_dir.display())
                 },
                 error: if errors.is_empty() { None } else { Some(errors.join("; ")) },
-                undo: if cancelled {
+                // Undo covers only items that actually landed.
+                undo: if ok_pairs.is_empty() {
                     None
                 } else if cut {
-                    Some(Undo::Move { pairs: pairs.clone() })
+                    Some(Undo::Move { pairs: ok_pairs.clone() })
                 } else {
                     // Copy is undoable: undo moves the copies to Trash.
-                    Some(Undo::Created { paths: pairs.iter().map(|(_, d)| d.clone()).collect() })
+                    Some(Undo::Created { paths: ok_pairs.iter().map(|(_, d)| d.clone()).collect() })
                 },
                 refresh: true,
             });
@@ -2729,50 +3309,17 @@ impl App {
             self.toast(if redo { "Nothing to redo" } else { "Nothing to undo" }, ToastKind::Info);
             return;
         };
-        // Compute the inverse to push onto the opposite stack.
-        let inverse = match &undo {
-            Undo::Rename { from, to } => Undo::Rename { from: to.clone(), to: from.clone() },
-            Undo::Move { pairs } => Undo::Move { pairs: pairs.iter().map(|(a, b)| (b.clone(), a.clone())).collect() },
-            // Created execution = trash; Trash execution = restore.
-            Undo::Created { paths } => Undo::Trash { originals: paths.clone() },
-            Undo::Trash { originals } => Undo::Created { paths: originals.clone() },
-            Undo::BulkRename { pairs } => Undo::BulkRename { pairs: pairs.iter().map(|(a, b)| (b.clone(), a.clone())).collect() },
-        };
-        if redo { self.undo_stack.push(inverse); } else { self.redo_stack.push(inverse); }
+        // The inverse is computed from what actually changed and pushed
+        // only on success (Msg::UndoDone); nothing is pushed up front.
         let tx = self.tx.clone();
         let verb = if redo { "Redid" } else { "Undid" };
+        let label = format!("{verb}: {}", undo_label(&undo));
         std::thread::spawn(move || {
-            let (label, result): (String, Result<(), String>) = match undo {
-                Undo::Rename { from, to } => (
-                    format!("{verb} rename → {}", from.file_name().unwrap_or(OsStr::new("?")).to_string_lossy()),
-                    fs::rename(&to, &from).map_err(|e| e.to_string()),
-                ),
-                Undo::Move { pairs } => {
-                    let n = pairs.len();
-                    let mut res = Ok(());
-                    for (orig, cur) in pairs.iter().rev() {
-                        if let Err(e) = move_path(cur, orig) { res = Err(e); break; }
-                    }
-                    (format!("{verb} move of {n} item(s)"), res)
-                }
-                Undo::Created { paths } => {
-                    // Undo-create = trash; redo-trash = trash again. Both land here
-                    // when the inverse mapping routes Created->Trash.
-                    let n = paths.len();
-                    (format!("{verb}: moved {n} item(s) to Trash"), trash_paths(&paths))
-                }
-                Undo::Trash { originals } => {
-                    let n = extras::restore_by_originals(&originals);
-                    if n > 0 { (format!("{verb}: restored {n} item(s) from Trash"), Ok(())) }
-                    else { ("Nothing restored from Trash".to_string(), Err("originals not found in Trash".into())) }
-                }
-                Undo::BulkRename { pairs } => {
-                    let plan: Vec<(PathBuf, PathBuf, Option<String>)> = pairs.iter().map(|(a, b)| (b.clone(), a.clone(), None)).collect();
-                    let n = pairs.len();
-                    (format!("{verb} bulk rename of {n} item(s)"), extras::bulk_rename_execute(&plan).map(|_| ()))
-                }
-            };
-            let _ = tx.send(Msg::OpDone { label, error: result.err(), undo: None, refresh: true });
+            let (result, inverse) = execute_undo(&undo);
+            let restore = if inverse.is_none() && result.is_err() { Some(undo) } else { None };
+            let _ = tx.send(Msg::UndoDone {
+                label, error: result.err(), redo, inverse, restore,
+            });
         });
     }
 
@@ -2865,8 +3412,31 @@ impl App {
 
     // -- preview ------------------------------------------------------------
 
+    fn poll_open_request(&mut self, ctx: &egui::Context) {
+        if self.open_req_last_check.elapsed() < Duration::from_millis(400) {
+            ctx.request_repaint_after(Duration::from_millis(450));
+            return;
+        }
+        self.open_req_last_check = Instant::now();
+        ctx.request_repaint_after(Duration::from_millis(450));
+        let req = open_request_path();
+        if let Ok(text) = fs::read_to_string(&req) {
+            let _ = fs::remove_file(&req);
+            let path = PathBuf::from(text.trim());
+            if path.is_dir() {
+                self.new_tab(path);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            } else if path.exists() {
+                if let Some(parent) = path.parent() {
+                    self.new_tab(parent.to_path_buf());
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+            }
+        }
+    }
+
     fn update_preview(&mut self) {
-        if !self.settings.preview && self.quicklook.is_none() {
+        if !self.settings.preview {
             self.preview = None;
             return;
         }
@@ -3163,7 +3733,11 @@ enum Act {
     CopyToOtherPane,
     MoveToOtherPane,
     ToggleDual,
-    QuickLook,
+    TogglePreview,
+    CompressFormat(u8),
+    CompressDialog,
+    Network,
+    ConnectServer,
     Palette,
     Benchmark,
     ToggleDefaultFm,
@@ -3223,7 +3797,210 @@ fn fmt_eta(secs: Option<f64>) -> String {
 }
 
 
+/// Strip a known archive extension (for the Compress… name field).
+fn strip_archive_ext(name: &str) -> &str {
+    let lower = name.to_lowercase();
+    for ext in [".tar.gz", ".tar.xz", ".tar.zst", ".tar.bz2", ".tgz", ".txz",
+                ".tzst", ".tbz2", ".zip", ".7z", ".tar", ".rar"] {
+        if lower.ends_with(ext) && name.len() > ext.len() {
+            return &name[..name.len() - ext.len()];
+        }
+    }
+    name
+}
+
+fn compress_base_name(paths: &[PathBuf]) -> String {
+    if paths.len() == 1 {
+        let name = file_name_of(&paths[0]);
+        let stem = strip_archive_ext(&name);
+        // file.txt -> file ; folder -> folder ; .hidden -> .hidden
+        let stem = if paths[0].is_dir() { stem } else {
+            match stem.rfind('.') {
+                Some(i) if i > 0 => &stem[..i],
+                _ => stem,
+            }
+        };
+        if stem.is_empty() { "archive".to_string() } else { stem.to_string() }
+    } else {
+        "archive".to_string()
+    }
+}
+
+/// First free `base<ext>` / `base (2)<ext>` … in dir (split parts
+/// `name<ext>.001` also count as taken). Never overwrites.
+fn unique_archive_dest(dir: &Path, base: &str, format: archive::CompressFormat, split: bool) -> PathBuf {
+    let ext = format.extension();
+    for n in 1..10_000 {
+        let cand = if n == 1 {
+            dir.join(format!("{base}{ext}"))
+        } else {
+            dir.join(format!("{base} ({n}){ext}"))
+        };
+        let taken = cand.symlink_metadata().is_ok()
+            || (split && PathBuf::from(format!("{}.001", cand.display())).symlink_metadata().is_ok());
+        if !taken {
+            return cand;
+        }
+    }
+    dir.join(format!("{base}{ext}"))
+}
+
+fn fmt_elapsed(secs: u64) -> String {
+    if secs < 60 { format!("{secs}s elapsed") }
+    else if secs < 3600 { format!("{}m {:02}s elapsed", secs / 60, secs % 60) }
+    else { format!("{}h {:02}m elapsed", secs / 3600, (secs % 3600) / 60) }
+}
+
+/// Progress callback for archive workers: converts ArchiveProgress into
+/// the shared op popup snapshot (percent / speed / ETA), throttled.
+fn archive_progress_cb(
+    tx: Sender<Msg>,
+    label: String,
+) -> impl FnMut(&archive::ArchiveProgress) {
+    let start = Instant::now();
+    let mut last_send = Instant::now() - Duration::from_millis(200);
+    let mut last_bytes = 0u64;
+    let mut last_at = Instant::now();
+    let mut speed = 0.0f64;
+    move |p: &archive::ArchiveProgress| {
+        let now = Instant::now();
+        let dt = now.duration_since(last_at).as_secs_f64();
+        if dt >= 0.25 {
+            let inst = p.done_bytes.saturating_sub(last_bytes) as f64 / dt;
+            speed = if speed == 0.0 { inst } else { speed * 0.6 + inst * 0.4 };
+            last_bytes = p.done_bytes;
+            last_at = now;
+        }
+        let done = p.total_bytes > 0 && p.done_bytes >= p.total_bytes;
+        if !done && now.duration_since(last_send) < Duration::from_millis(80) {
+            return;
+        }
+        last_send = now;
+        let frac = if p.total_bytes > 0 {
+            (p.done_bytes as f64 / p.total_bytes as f64).min(1.0) as f32
+        } else if p.total_files > 0 {
+            (p.done_files as f64 / p.total_files as f64).min(1.0) as f32
+        } else {
+            0.0
+        };
+        let eta = if p.total_bytes > p.done_bytes && speed > 0.0 {
+            Some((p.total_bytes - p.done_bytes) as f64 / speed)
+        } else if done {
+            Some(0.0)
+        } else {
+            None
+        };
+        let _ = start;
+        let _ = tx.send(Msg::OpProgress {
+            label: label.clone(),
+            frac,
+            snap: Some(engine::ProgressSnap {
+                done_bytes: p.done_bytes,
+                total_bytes: p.total_bytes,
+                done_files: p.done_files,
+                total_files: p.total_files,
+                speed_bps: speed,
+                eta_secs: eta,
+                current: p.current.clone(),
+            }),
+        });
+    }
+}
+
 impl App {
+    /// Start compressing `paths` into dest_dir/base_name with real
+    /// format/level/password/split, wired to the shared progress popup
+    /// (op_ctl pause/cancel + op_snap percent/speed/ETA).
+    fn start_compress(
+        &mut self,
+        paths: Vec<PathBuf>,
+        dest_dir: PathBuf,
+        base_name: &str,
+        opts: archive::CompressOptions,
+    ) {
+        if self.op_ctl.is_some() {
+            self.toast("Wait for the current operation to finish", ToastKind::Info);
+            return;
+        }
+        if paths.is_empty() {
+            self.toast("Select something to compress first", ToastKind::Info);
+            return;
+        }
+        if parse_archive_loc(&dest_dir).is_some() {
+            self.toast("Archives are read-only — extract first", ToastKind::Info);
+            return;
+        }
+        let base = strip_archive_ext(base_name.trim()).trim().to_string();
+        if base.is_empty() || base.contains('/') {
+            self.toast("Give the archive a valid name", ToastKind::Error);
+            return;
+        }
+        if let Some(hint) = opts.format.missing_tool_hint(&opts) {
+            self.toast(hint, ToastKind::Error);
+            return;
+        }
+        let dest = unique_archive_dest(&dest_dir, &base, opts.format, opts.split_mb.is_some());
+        let ctl = engine::OpControl::new();
+        self.op_ctl = Some(ctl.clone());
+        self.op_title = format!("Compressing to {}…", file_name_of(&dest));
+        self.op_label = Some(self.op_title.clone());
+        self.op_frac = Some(0.0);
+        self.op_snap = None;
+        self.op_started = Some(Instant::now());
+        let tx = self.tx.clone();
+        let label = self.op_title.clone();
+        std::thread::spawn(move || {
+            let mut cb = archive_progress_cb(tx.clone(), label);
+            let r = archive::create_archive(&paths, &dest, &opts, &ctl, &mut cb);
+            let (label, error, undo) = match r {
+                Ok(created) => (
+                    format!("Created {}", created.iter().map(|p| file_name_of(p)).collect::<Vec<_>>().join(", ")),
+                    None,
+                    Some(Undo::Created { paths: created }),
+                ),
+                Err(e) if e == archive::CANCELLED => ("Compression cancelled".to_string(), None, None),
+                Err(e) => ("Compress failed".to_string(), Some(e), None),
+            };
+            let _ = tx.send(Msg::OpDone { label, error, undo, refresh: true });
+        });
+    }
+
+    /// Extract with staging safety + shared progress popup.
+    fn start_extract(&mut self, archive_path: PathBuf) {
+        if self.op_ctl.is_some() {
+            self.toast("Wait for the current operation to finish", ToastKind::Info);
+            return;
+        }
+        let dest_parent = real_dir_of(&self.cwd);
+        let name = file_name_of(&archive_path);
+        let stem = strip_archive_ext(&name).to_string();
+        let stem = if stem.is_empty() { "extracted".to_string() } else { stem };
+        let dest = unique_dest(&dest_parent, &stem);
+        let ctl = engine::OpControl::new();
+        self.op_ctl = Some(ctl.clone());
+        self.op_title = format!("Extracting {name}…");
+        self.op_label = Some(self.op_title.clone());
+        self.op_frac = Some(0.0);
+        self.op_snap = None;
+        self.op_started = Some(Instant::now());
+        let tx = self.tx.clone();
+        let label = self.op_title.clone();
+        std::thread::spawn(move || {
+            let mut cb = archive_progress_cb(tx.clone(), label);
+            let r = archive::extract_archive_progress(&archive_path, &dest, &ctl, &mut cb);
+            let (label, error, undo) = match r {
+                Ok(n) => (
+                    format!("Extracted {n} file(s) to {}", file_name_of(&dest)),
+                    None,
+                    Some(Undo::Created { paths: vec![dest.clone()] }),
+                ),
+                Err(e) if e == archive::CANCELLED => ("Extraction cancelled".to_string(), None, None),
+                Err(e) => ("Extract failed".to_string(), Some(e), None),
+            };
+            let _ = tx.send(Msg::OpDone { label, error, undo, refresh: true });
+        });
+    }
+
     fn apply_act(&mut self, act: Act, ctx: &egui::Context) {
         match act {
             Act::Navigate(p) => self.navigate(p, true),
@@ -3343,7 +4120,7 @@ impl App {
                     self.settings.sort_key = key;
                     self.settings.sort_asc = true;
                 }
-                save_settings(&self.settings);
+                self.record_folder_view();
                 self.resort_and_refilter();
             }
             Act::Undo => self.do_undo(),
@@ -3365,39 +4142,13 @@ impl App {
                     self.selected.insert(p);
                 }
             }
-            Act::ExtractHere(p) => {
-                let dest_parent = real_dir_of(&self.cwd);
-                let stem = p.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "extracted".into());
-                let stem = stem.strip_suffix(".tar").unwrap_or(&stem).to_string();
-                let dest = unique_dest(&dest_parent, &stem);
-                let tx = self.tx.clone();
-                self.op_label = Some("Extracting…".into());
-                std::thread::spawn(move || {
-                    let r = archive::extract_archive(&p, &dest);
-                    let _ = tx.send(Msg::OpDone {
-                        label: match &r { Ok(n) => format!("Extracted {n} file(s) to {}", dest.display()), Err(_) => "Extract failed".into() },
-                        error: r.err(), undo: None, refresh: true,
-                    });
-                });
-            }
+            Act::ExtractHere(p) => self.start_extract(p),
             Act::CompressZip => {
                 let paths = self.active_selected_paths();
-                if !paths.is_empty() {
-                    let dest_dir = self.active_cwd();
-                    let base = if paths.len() == 1 {
-                        paths[0].file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "archive".into())
-                    } else { "archive".to_string() };
-                    let dest = unique_dest(&dest_dir, &format!("{base}.zip"));
-                    let tx = self.tx.clone();
-                    self.op_label = Some("Compressing…".into());
-                    std::thread::spawn(move || {
-                        let r = archive::create_zip(&paths, &dest);
-                        let _ = tx.send(Msg::OpDone {
-                            label: format!("Created {}", dest.display()),
-                            error: r.err(), undo: None, refresh: true,
-                        });
-                    });
-                }
+                let base = compress_base_name(&paths);
+                let dest_dir = self.active_cwd();
+                self.start_compress(paths, dest_dir, &base,
+                    archive::CompressOptions::new(archive::CompressFormat::Zip));
             }
             Act::BulkRename => {
                 let paths = self.active_selected_paths();
@@ -3459,11 +4210,52 @@ impl App {
                 }
             }
             Act::ToggleDual => self.toggle_dual(),
-            Act::QuickLook => {
-                if let Some(pos) = self.anchor.or_else(|| if self.display.is_empty() { None } else { Some(0) }) {
-                    self.quicklook = Some(pos);
-                    self.move_selection_to(pos);
+            Act::TogglePreview => {
+                self.settings.preview = !self.settings.preview;
+                self.save_settings_now();
+                self.update_preview();
+            }
+            Act::CompressFormat(fmt) => {
+                // Quick compress in the chosen real format, defaults.
+                let Some(format) = archive::CompressFormat::from_index(fmt) else { return };
+                let paths = self.active_selected_paths();
+                let base = compress_base_name(&paths);
+                let dest_dir = self.active_cwd();
+                self.start_compress(paths, dest_dir, &base,
+                    archive::CompressOptions::new(format));
+            }
+            Act::CompressDialog => {
+                let paths = self.active_selected_paths();
+                if paths.is_empty() {
+                    self.toast("Select something to compress first", ToastKind::Info);
+                } else if parse_archive_loc(&self.active_cwd()).is_some() {
+                    self.toast("Archives are read-only — extract first", ToastKind::Info);
+                } else {
+                    self.dialog = Dialog::Compress {
+                        name: compress_base_name(&paths),
+                        dest_dir: self.active_cwd(),
+                        paths,
+                        format: archive::CompressFormat::Zip.index(),
+                        level: 6,
+                        password: String::new(),
+                        confirm: String::new(),
+                        show_password: false,
+                        split: false,
+                        split_mb: "100".to_string(),
+                    };
                 }
+            }
+            Act::Network => {
+                let gvfs = gvfs_dir();
+                if gvfs.is_dir() && fs::read_dir(&gvfs).map(|mut d| d.next().is_some()).unwrap_or(false) {
+                    self.navigate(gvfs, true);
+                } else {
+                    self.toast("No network mounts yet \u{2014} connect to a server first", ToastKind::Info);
+                    self.dialog = Dialog::ConnectServer { text: "smb://".to_string() };
+                }
+            }
+            Act::ConnectServer => {
+                self.dialog = Dialog::ConnectServer { text: "smb://".to_string() };
             }
             Act::Palette => { self.palette = Some((String::new(), 0)); }
             Act::Benchmark => {
@@ -3591,6 +4383,9 @@ impl App {
         let paused = ctl.paused.load(std::sync::atomic::Ordering::Relaxed);
         let snap = self.op_snap.clone();
         let frac = self.op_frac.unwrap_or(0.0).clamp(0.0, 1.0);
+        // Unknown total (tar-family extraction): indeterminate bar.
+        let unknown_total = snap.as_ref().map(|s| s.total_bytes == 0 && s.total_files == 0).unwrap_or(false);
+        let elapsed = self.op_started.map(|t| t.elapsed().as_secs());
         let title = if paused {
             "Paused".to_string()
         } else if frac >= 1.0 {
@@ -3616,28 +4411,53 @@ impl App {
                             ui.spinner();
                             ui.label(egui::RichText::new(title).size(15.0).strong().color(pal.text));
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                ui.label(egui::RichText::new(format!("{:.0}%", frac * 100.0)).size(15.0).strong().color(pal.accent));
+                                let pct = if unknown_total { "…".to_string() }
+                                    else { format!("{:.0}%", frac * 100.0) };
+                                ui.label(egui::RichText::new(pct).size(15.0).strong().color(pal.accent));
                             });
                         });
                         ui.add_space(8.0);
                         // Paint-only bar inside the overlay card.
                         let (rect, _) = ui.allocate_exact_size(egui::vec2(360.0, 10.0), egui::Sense::hover());
                         ui.painter().rect_filled(rect, 5.0, pal.surface2);
-                        let mut fill = rect;
-                        fill.set_width(rect.width() * frac);
-                        if frac > 0.0 {
-                            ui.painter().rect_filled(fill, 5.0, pal.accent);
+                        if unknown_total && !paused {
+                            // Sliding segment: working, total not known yet.
+                            let t = (ctx.input(|i| i.time) as f32 * 0.35).fract();
+                            let seg_w = rect.width() * 0.3;
+                            let x = rect.left() + t * (rect.width() + seg_w) - seg_w;
+                            let seg = egui::Rect::from_min_max(
+                                egui::pos2(x.max(rect.left()), rect.top()),
+                                egui::pos2((x + seg_w).min(rect.right()), rect.bottom()),
+                            );
+                            if seg.width() > 0.0 {
+                                ui.painter().rect_filled(seg, 5.0, pal.accent);
+                            }
+                        } else {
+                            let mut fill = rect;
+                            fill.set_width(rect.width() * frac);
+                            if frac > 0.0 {
+                                ui.painter().rect_filled(fill, 5.0, pal.accent);
+                            }
                         }
                         ui.add_space(8.0);
                         if let Some(s) = &snap {
                             let speed = if s.speed_bps > 0.0 { format!("{}/s", human_size(s.speed_bps as u64)) } else { "—/s".to_string() };
+                            let files_part = if s.total_files > 0 {
+                                format!("{} of {} files", s.done_files, s.total_files)
+                            } else {
+                                format!("{} files", s.done_files)
+                            };
+                            let bytes_part = if s.total_bytes > 0 {
+                                format!("{} / {}", human_size(s.done_bytes), human_size(s.total_bytes))
+                            } else {
+                                human_size(s.done_bytes)
+                            };
                             ui.label(egui::RichText::new(format!(
-                                "{} of {} files  ·  {} / {}",
-                                s.done_files, s.total_files,
-                                human_size(s.done_bytes), human_size(s.total_bytes)
+                                "{files_part}  ·  {bytes_part}"
                             )).size(13.0).color(pal.text));
+                            let elapsed_part = elapsed.map(|e| format!("  ·  {}", fmt_elapsed(e))).unwrap_or_default();
                             ui.label(egui::RichText::new(format!(
-                                "Speed {speed}  ·  {}",
+                                "Speed {speed}  ·  {}{elapsed_part}",
                                 fmt_eta(s.eta_secs)
                             )).size(13.0).color(pal.muted));
                             if !s.current.is_empty() {
@@ -3744,7 +4564,7 @@ impl App {
         }
         if ctrl && shift && pressed(egui::Key::V) {
             self.settings.preview = !self.settings.preview;
-            save_settings(&self.settings);
+            self.save_settings_now();
             self.update_preview();
             return;
         }
@@ -3797,8 +4617,12 @@ impl App {
         if pressed(egui::Key::Escape) {
             if self.palette.is_some() {
                 self.palette = None;
-            } else if self.quicklook.is_some() {
-                self.quicklook = None;
+            } else if self.settings.preview && !self.selected.is_empty() && self.filter_text.is_empty() {
+                // Esc closes preview drawer only when nothing else pending;
+                // fallthrough handled below by selection clear if preview off.
+                self.settings.preview = false;
+                self.save_settings_now();
+                self.update_preview();
             } else if self.path_editing {
                 self.path_editing = false;
             } else if self.searching || self.loading {
@@ -3815,25 +4639,11 @@ impl App {
             }
             return;
         }
-        if self.quicklook.is_some() && !typing {
-            if pressed(egui::Key::ArrowRight) || pressed(egui::Key::ArrowDown) {
-                let next = (self.quicklook.unwrap_or(0) + 1).min(self.display.len().saturating_sub(1));
-                self.quicklook = Some(next);
-                self.move_selection_to(next);
-            } else if pressed(egui::Key::ArrowLeft) || pressed(egui::Key::ArrowUp) {
-                let next = self.quicklook.unwrap_or(0).saturating_sub(1);
-                self.quicklook = Some(next);
-                self.move_selection_to(next);
-            } else if pressed(egui::Key::Space) {
-                self.quicklook = None;
-            }
-            return;
-        }
         if typing {
             return;
         }
-        if pressed(egui::Key::Space) && !self.selected.is_empty() {
-            push(Act::QuickLook);
+        if pressed(egui::Key::Space) {
+            push(Act::TogglePreview);
             return;
         }
         if alt && pressed(egui::Key::ArrowLeft) {
@@ -3844,7 +4654,7 @@ impl App {
             push(Act::Refresh);
         } else if ctrl && pressed(egui::Key::H) {
             self.settings.hidden = !self.settings.hidden;
-            save_settings(&self.settings);
+            self.save_settings_now();
             self.refilter();
         } else if ctrl && pressed(egui::Key::Z) {
             push(Act::Undo);
@@ -3897,7 +4707,7 @@ impl App {
         });
         for t in texts {
             if t == " " {
-                // Space is Quick Look, not type-to-jump.
+                // Space toggles Preview drawer, not type-to-jump.
             } else if t == "?" {
                 push(Act::Help);
             } else if !ctrl && !alt && t.chars().all(|c| !c.is_control()) {
@@ -3929,59 +4739,47 @@ impl App {
         entry: &Entry,
         acts: &std::cell::RefCell<Vec<Act>>,
     ) {
-        // Traditional order (Explorer/Nemo): open, clipboard, rename,
-        // tools, destructive separated near the end, Properties last.
-        // No shortcut hints in menus (Tasvir rule).
+        // 3.0 short normal menu (<=11): tools live in palette/settings.
         let push = |a: Act| acts.borrow_mut().push(a);
         let item = |ui: &mut egui::Ui, label: &str| ui.button(label).clicked();
         if item(ui, "Open") { push(Act::Open(entry_idx)); ui.close_menu(); }
-        if entry.is_dir && item(ui, "Open in new tab") { push(Act::OpenNewTab(entry_idx)); ui.close_menu(); }
-        if !entry.is_dir && item(ui, "Open with…") { push(Act::OpenWith(entry.path.clone())); ui.close_menu(); }
-        if item(ui, "Quick Look") { push(Act::QuickLook); ui.close_menu(); }
+        if entry.is_dir {
+            if item(ui, "Open in new tab") { push(Act::OpenNewTab(entry_idx)); ui.close_menu(); }
+        } else if item(ui, "Open with\u{2026}") { push(Act::OpenWith(entry.path.clone())); ui.close_menu(); }
+        if item(ui, "Preview") { push(Act::TogglePreview); ui.close_menu(); }
         ui.separator();
         if item(ui, "Copy") { push(Act::Copy); ui.close_menu(); }
         if item(ui, "Cut") { push(Act::Cut); ui.close_menu(); }
         if item(ui, "Paste") { push(Act::Paste); ui.close_menu(); }
-        if item(ui, "Copy path") { push(Act::CopyPath(entry.path.clone())); ui.close_menu(); }
         ui.separator();
         if item(ui, "Rename") { push(Act::Rename); ui.close_menu(); }
-        if item(ui, "Bulk rename\u{2026}") { push(Act::BulkRename); ui.close_menu(); }
-        if item(ui, "Add / remove favorite") { push(Act::ToggleFavorite(entry.path.clone())); ui.close_menu(); }
-        ui.menu_button("Colour tag", |ui| {
-            for (code, label, _) in extras::TAG_COLORS {
-                if ui.button(label).clicked() {
-                    push(Act::Tag(entry.path.clone(), code));
-                    ui.close_menu();
-                }
-            }
-            if ui.button("Clear tag").clicked() {
-                push(Act::Tag(entry.path.clone(), 0));
-                ui.close_menu();
-            }
-        });
-        ui.separator();
         if archive::is_archive(&entry.path) {
             if item(ui, "Extract here") { push(Act::ExtractHere(entry.path.clone())); ui.close_menu(); }
-        } else if item(ui, "Compress to .zip") { push(Act::CompressZip); ui.close_menu(); }
-        if entry.cat == Cat::Image && item(ui, "Resize / convert images\u{2026}") { push(Act::BatchImage); ui.close_menu(); }
-        if !entry.is_dir && item(ui, "Checksum\u{2026}") { push(Act::Checksum(entry.path.clone())); ui.close_menu(); }
-        if !entry.is_dir && item(ui, "Split into parts\u{2026}") { push(Act::SplitFile(entry.path.clone())); ui.close_menu(); }
-        if entry.name.contains(".part") && item(ui, "Join parts") { push(Act::JoinParts(entry.path.clone())); ui.close_menu(); }
-        if entry.is_dir && item(ui, "Calculate folder size") { push(Act::FolderSize(entry.path.clone())); ui.close_menu(); }
-        if item(ui, "Open containing folder") { push(Act::OpenContaining(entry.path.clone())); ui.close_menu(); }
-        if item(ui, "Open terminal here") { push(Act::Terminal); ui.close_menu(); }
-        if item(ui, "Open in VS Code") { push(Act::OpenVsCode(entry.path.clone())); ui.close_menu(); }
+        } else {
+            ui.menu_button("Compress", |ui| {
+                for format in archive::CompressFormat::ALL {
+                    if ui.button(format.label()).clicked() {
+                        push(Act::CompressFormat(format.index()));
+                        ui.close_menu();
+                    }
+                }
+                ui.separator();
+                if ui.button("Compress\u{2026}").clicked() {
+                    push(Act::CompressDialog);
+                    ui.close_menu();
+                }
+            });
+        }
         ui.separator();
         let in_trash = entry.path.to_string_lossy().contains("/.local/share/Trash/");
-        if in_trash && item(ui, "Restore from Trash") { push(Act::RestoreTrash(entry.path.clone())); ui.close_menu(); }
-        if item(ui, "Move to Trash") { push(Act::Trash); ui.close_menu(); }
-        if item(ui, "Delete permanently") { push(Act::Permanent); ui.close_menu(); }
-        if item(ui, "Secure delete\u{2026}") { push(Act::SecureDelete); ui.close_menu(); }
-        ui.separator();
+        if in_trash {
+            if item(ui, "Restore from Trash") { push(Act::RestoreTrash(entry.path.clone())); ui.close_menu(); }
+        } else if item(ui, "Move to Trash") { push(Act::Trash); ui.close_menu(); }
         if item(ui, "Properties") { push(Act::Properties(entry_idx)); ui.close_menu(); }
     }
 
     fn background_context_menu(ui: &mut egui::Ui, acts: &std::cell::RefCell<Vec<Act>>, cwd: &Path) {
+        // 3.0 short normal background menu.
         let push = |a: Act| acts.borrow_mut().push(a);
         if cwd.to_string_lossy().contains("/.local/share/Trash/") {
             if ui.button("Empty Trash").clicked() {
@@ -3990,56 +4788,12 @@ impl App {
             }
             ui.separator();
         }
-        if ui.button("New folder").clicked() {
-            push(Act::NewFolder);
-            ui.close_menu();
-        }
-        if ui.button("New file").clicked() {
-            push(Act::NewFile);
-            ui.close_menu();
-        }
-        if ui.button("Paste").clicked() {
-            push(Act::Paste);
-            ui.close_menu();
-        }
+        if ui.button("New folder").clicked() { push(Act::NewFolder); ui.close_menu(); }
+        if ui.button("New file").clicked() { push(Act::NewFile); ui.close_menu(); }
         ui.separator();
-        if ui.button("Open terminal here").clicked() {
-            push(Act::Terminal);
-            ui.close_menu();
-        }
-        if ui.button("Refresh").clicked() {
-            push(Act::Refresh);
-            ui.close_menu();
-        }
-        if ui.button("Select all").clicked() {
-            push(Act::SelectAll);
-            ui.close_menu();
-        }
-        ui.separator();
-        if ui.button("Disk usage here…").clicked() {
-            push(Act::DiskUsage);
-            ui.close_menu();
-        }
-        if ui.button("Dual pane").clicked() {
-            push(Act::ToggleDual);
-            ui.close_menu();
-        }
-        if ui.button("Command palette").clicked() {
-            push(Act::Palette);
-            ui.close_menu();
-        }
-        if ui.button("Find duplicates here\u{2026}").clicked() {
-            push(Act::FindDuplicates);
-            ui.close_menu();
-        }
-        if ui.button("Undo history\u{2026}").clicked() {
-            push(Act::UndoHistory);
-            ui.close_menu();
-        }
-        if ui.button("Speed test…").clicked() {
-            push(Act::Benchmark);
-            ui.close_menu();
-        }
+        if ui.button("Paste").clicked() { push(Act::Paste); ui.close_menu(); }
+        if ui.button("Refresh").clicked() { push(Act::Refresh); ui.close_menu(); }
+        if ui.button("Select all").clicked() { push(Act::SelectAll); ui.close_menu(); }
     }
 
     fn click_select(&mut self, display_pos: usize, entry: &Entry, ctx: &egui::Context) {
@@ -4333,6 +5087,7 @@ impl eframe::App for App {
             ));
         }
         self.poll_messages(ctx);
+        self.poll_open_request(ctx);
         self.maybe_watch(ctx);
         // Files dragged in from Nemo/desktop/another app: copy here.
         let dropped: Vec<PathBuf> = ctx.input(|i| {
@@ -4359,7 +5114,8 @@ impl eframe::App for App {
         // Demo progress card for screenshot proof (ASTRO_DEMO_PROGRESS=1).
         if self.screenshot.is_some() && std::env::var_os("ASTRO_DEMO_PROGRESS").is_some() && self.op_ctl.is_none() {
             self.op_ctl = Some(engine::OpControl::new());
-            self.op_title = "Copying…".to_string();
+            self.op_title = "Compressing to photos.zip…".to_string();
+            self.op_started = Some(Instant::now() - Duration::from_secs(83));
             self.op_label = Some("Copying 1,240/2,000 files".to_string());
             self.op_frac = Some(0.62);
             self.op_snap = Some(engine::ProgressSnap {
@@ -4368,6 +5124,22 @@ impl eframe::App for App {
                 speed_bps: 184_549_376.0, eta_secs: Some(12.0),
                 current: "holiday-video.mp4".to_string(),
             });
+        }
+        // Demo Compress dialog for screenshot proof.
+        if self.screenshot.is_some() && std::env::var_os("ASTRO_DEMO_COMPRESS").is_some()
+            && matches!(self.dialog, Dialog::None) {
+            self.dialog = Dialog::Compress {
+                paths: vec![home_dir().join("Pictures"), home_dir().join("report.pdf")],
+                dest_dir: home_dir().join("Downloads"),
+                name: "photos".to_string(),
+                format: archive::CompressFormat::SevenZip.index(),
+                level: 6,
+                password: String::new(),
+                confirm: String::new(),
+                show_password: false,
+                split: false,
+                split_mb: "100".to_string(),
+            };
         }
         // Demo tabs only (screenshot proof, no dialog).
         if self.screenshot.is_some() && std::env::var_os("ASTRO_DEMO_TABS").is_some() && self.tabs.len() < 3 {
@@ -4478,9 +5250,9 @@ impl eframe::App for App {
                         // Folder mark: small amber folder, vertically centred.
                         let fc = egui::pos2(rect.left() + 15.0, rect.center().y);
                         let fr = egui::Rect::from_center_size(egui::pos2(fc.x, fc.y + 1.0), egui::vec2(14.0, 10.0));
-                        ui.painter().rect_filled(fr, 2.0, rgb(0xd9, 0xa4, 0x41));
+                        ui.painter().rect_filled(fr, 2.0, rgb(0xc2, 0x9a, 0x5e));
                         let tab_r = egui::Rect::from_min_size(egui::pos2(fr.left(), fr.top() - 3.0), egui::vec2(7.0, 4.0));
-                        ui.painter().rect_filled(tab_r, 1.5, rgb(0xd9, 0xa4, 0x41));
+                        ui.painter().rect_filled(tab_r, 1.5, rgb(0xc2, 0x9a, 0x5e));
                         let text_max = ((tab_w - 58.0) / 7.0).max(4.0) as usize;
                         let text = if pinned { format!("📌 {}", truncate_to(label, text_max.saturating_sub(2))) } else { truncate_to(label, text_max) };
                         ui.painter().text(
@@ -4571,6 +5343,7 @@ impl eframe::App for App {
                     egui::Layout::left_to_right(egui::Align::Center),
                     |ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
+                    let (search_w, crumb_w) = toolbar_layout(ui.available_width());
                     if chevron_button(ui, &pal, 0, "Back", !self.back.is_empty())
                         .clicked()
                     {
@@ -4600,8 +5373,7 @@ impl eframe::App for App {
                     // Address bar: ONE fixed 34px rect; breadcrumb and text
                     // edit swap inside it, pencil inside the right edge.
                     // No layout shift, text vertically centred.
-                    let reserved = 482.0;
-                    let crumb_w = (ui.available_width() - reserved).max(180.0);
+                    // crumb_w from toolbar_layout: search stays centred.
                     {
                         let (bar_rect, _) = ui.allocate_exact_size(egui::vec2(crumb_w, 34.0), egui::Sense::hover());
                         ui.painter().rect_filled(bar_rect, egui::Rounding::same(13.0), pal.surface);
@@ -4723,7 +5495,6 @@ impl eframe::App for App {
                     }
 
                     // Search / filter (one clean field)
-                    let search_w = 168.0; // fixed: toolbar never jumps
                     let fres = ui.add_sized(
                         [search_w, 34.0],
                         egui::TextEdit::singleline(&mut self.filter_text)
@@ -4769,6 +5540,10 @@ impl eframe::App for App {
                         self.start_scan();
                     }
 
+                    // Right zone: push actions to the toolbar edge.
+                    let right_w = 275.0;
+                    let spare = ui.available_width() - right_w;
+                    if spare > 0.0 { ui.add_space(spare); }
                     // Small icon actions (tooltips on hover)
                     if toolbar_icon(ui, &pal, 0, "New folder", true, false).clicked() {
                         acts.borrow_mut().push(Act::NewFolder);
@@ -4788,15 +5563,16 @@ impl eframe::App for App {
                         && self.settings.grid
                     {
                         self.settings.grid = false;
-                        save_settings(&self.settings);
+                        self.record_folder_view();
                     }
                     if toolbar_icon(ui, &pal, 7, "Grid view", true, self.settings.grid).clicked()
                         && !self.settings.grid
                     {
                         self.settings.grid = true;
-                        save_settings(&self.settings);
+                        self.record_folder_view();
                     }
                     ui.spacing_mut().button_padding = egui::vec2(8.0, 8.5);
+                    let compact_before = self.settings.compact;
                     ui.menu_button(egui::RichText::new("⚙").size(15.0), |ui| {
                         ui.set_min_width(252.0);
                         let max_h = (ui.ctx().screen_rect().height() - 130.0).clamp(280.0, 640.0);
@@ -4868,12 +5644,15 @@ impl eframe::App for App {
                             }
                         }
                         if changed {
-                            save_settings(&self.settings);
+                            self.save_settings_now();
                         }
                         });
                     })
                     .response
                     .on_hover_text("Settings");
+                    if self.settings.compact != compact_before {
+                        self.record_folder_view();
+                    }
                 });
 
                 // Thin indeterminate progress bar while loading / operating.
@@ -5010,7 +5789,7 @@ impl eframe::App for App {
                                 rect.top() + fy * rect.height(),
                             ),
                             if a > 30 { 1.2 } else { 0.8 },
-                            egui::Color32::from_rgba_unmultiplied(220, 228, 255, a as u8),
+                            egui::Color32::from_rgba_unmultiplied(235, 235, 240, a as u8),
                         );
                     }
                 }
@@ -5035,6 +5814,26 @@ impl eframe::App for App {
                 let mut shown: Vec<PathBuf> = places.iter().map(|(_, _, p)| p.clone()).collect();
                 for (label, glyph, path) in places {
                     self.sidebar_row(ui, &pal, glyph, &label, path, &acts);
+                }
+                // Network + Connect to Server (3.0, always visible)
+                for (glyph, label, act) in [("\u{1f310}", "Network", Act::Network),
+                                            ("+", "Connect to Server", Act::ConnectServer)] {
+                    let (rect, resp) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width(), 36.0), egui::Sense::click());
+                    if resp.hovered() {
+                        ui.painter().rect_filled(rect, 9.0, pal.hover);
+                    }
+                    let chip = egui::Rect::from_min_size(
+                        egui::pos2(rect.left() + 8.0, rect.center().y - 15.0),
+                        egui::vec2(30.0, 30.0));
+                    ui.painter().rect_filled(chip, 9.0, pal.surface);
+                    ui.painter().text(chip.center(), egui::Align2::CENTER_CENTER, glyph,
+                        egui::FontId::proportional(15.0), pal.muted);
+                    ui.painter().text(
+                        egui::pos2(rect.left() + 48.0, rect.center().y),
+                        egui::Align2::LEFT_CENTER, label,
+                        egui::FontId::proportional(14.5), pal.muted);
+                    if resp.clicked() { acts.borrow_mut().push(act); }
                 }
                 let bookmarks: Vec<(String, PathBuf)> = self.bookmarks.iter()
                     .filter(|(_, p)| !shown.contains(p)).take(4).cloned().collect();
@@ -5088,6 +5887,7 @@ impl eframe::App for App {
                 );
                 ui.add_space(4.0);
                 self.sidebar_row(ui, &pal, "💾", "Root (/)", PathBuf::from("/"), &acts);
+
                 // Trash row (special navigation + drop target)
                 {
                     let trash_dir = home_dir().join(".local/share/Trash/files");
@@ -5238,7 +6038,6 @@ impl eframe::App for App {
             });
 
         self.palette_ui(ctx, &pal, &acts);
-        self.quicklook_ui(ctx, &pal);
 
         // ---- Toasts -------------------------------------------------------
         if !self.toasts.is_empty() {
@@ -5433,7 +6232,7 @@ impl App {
             ("Rename / bulk rename", "rename"), ("Bulk rename selected", "bulk"),
             ("Move to Trash", "trash"), ("Undo", "undo"), ("Redo", "redo"),
             ("Toggle dual pane", "dual"), ("Copy to other pane", "copy-other"),
-            ("Move to other pane", "move-other"), ("Quick Look", "quicklook"),
+            ("Move to other pane", "move-other"), ("Preview", "preview"), ("Network", "network"), ("Connect to Server\u{2026}", "connect"),
             ("Disk usage here", "disk"), ("Compress to .zip", "zip"),
             ("Open terminal here", "terminal"), ("Refresh", "refresh"),
             ("Select all", "select-all"), ("Toggle hidden files", "hidden"),
@@ -5498,19 +6297,20 @@ impl App {
                 "dual" => acts.borrow_mut().push(Act::ToggleDual),
                 "copy-other" => acts.borrow_mut().push(Act::CopyToOtherPane),
                 "move-other" => acts.borrow_mut().push(Act::MoveToOtherPane),
-                "quicklook" => acts.borrow_mut().push(Act::QuickLook),
+                "network" => acts.borrow_mut().push(Act::Network),
+                "connect" => acts.borrow_mut().push(Act::ConnectServer),
                 "disk" => acts.borrow_mut().push(Act::DiskUsage),
                 "zip" => acts.borrow_mut().push(Act::CompressZip),
                 "terminal" => acts.borrow_mut().push(Act::Terminal),
                 "refresh" => acts.borrow_mut().push(Act::Refresh),
                 "select-all" => acts.borrow_mut().push(Act::SelectAll),
-                "hidden" => { self.settings.hidden = !self.settings.hidden; save_settings(&self.settings); self.refilter(); }
-                "preview" => { self.settings.preview = !self.settings.preview; save_settings(&self.settings); self.update_preview(); }
-                "list" => { self.settings.grid = false; save_settings(&self.settings); }
-                "grid" => { self.settings.grid = true; save_settings(&self.settings); }
-                "group-type" => { self.settings.group = 1; save_settings(&self.settings); self.resort_and_refilter(); }
-                "group-date" => { self.settings.group = 2; save_settings(&self.settings); self.resort_and_refilter(); }
-                "group-none" => { self.settings.group = 0; save_settings(&self.settings); self.resort_and_refilter(); }
+                "hidden" => { self.settings.hidden = !self.settings.hidden; self.save_settings_now(); self.refilter(); }
+                "preview" => { self.settings.preview = !self.settings.preview; self.save_settings_now(); self.update_preview(); }
+                "list" => { self.settings.grid = false; self.record_folder_view(); }
+                "grid" => { self.settings.grid = true; self.record_folder_view(); }
+                "group-type" => { self.settings.group = 1; self.save_settings_now(); self.resort_and_refilter(); }
+                "group-date" => { self.settings.group = 2; self.save_settings_now(); self.resort_and_refilter(); }
+                "group-none" => { self.settings.group = 0; self.save_settings_now(); self.resort_and_refilter(); }
                 "default-fm" => acts.borrow_mut().push(Act::ToggleDefaultFm),
                 "benchmark" => acts.borrow_mut().push(Act::Benchmark),
                 "help" => acts.borrow_mut().push(Act::Help),
@@ -5526,77 +6326,6 @@ impl App {
             }
         }
         self.palette = if close { None } else { Some((query, sel)) };
-    }
-
-    fn quicklook_ui(&mut self, ctx: &egui::Context, pal: &Pal) {
-        let Some(pos) = self.quicklook else { return };
-        let Some(&ei) = self.display.get(pos) else { self.quicklook = None; return };
-        let e = self.entries[ei].clone();
-        let mut close = false;
-        let pv_tex = self.preview.as_ref().filter(|p| p.path == e.path).and_then(|p| p.tex.clone());
-        let pv_text = self.preview.as_ref().filter(|p| p.path == e.path).and_then(|p| p.text.clone());
-        egui::Window::new("Quick Look")
-            .title_bar(false).collapsible(false).resizable(false)
-            .movable(true)
-                    .default_pos(ctx.screen_rect().center() - egui::vec2(210.0, 150.0))
-            .frame(egui::Frame::none().fill(pal.panel).stroke(egui::Stroke::new(1.0_f32, pal.border))
-                .rounding(egui::Rounding::same(14.0)).inner_margin(egui::Margin::same(16.0)))
-            .show(ctx, |ui| {
-                ui.set_width(640.0);
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new(truncate_to(&e.name, 56)).strong().size(16.0).color(pal.text));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if icon_button(ui, pal, "×", "Close", true).clicked() { close = true; }
-                        ui.label(egui::RichText::new(format!("{} / {}", pos + 1, self.display.len())).size(12.0).color(pal.faint));
-                    });
-                });
-                ui.label(egui::RichText::new(format!("{} · {} · {}", e.kind, e.size_text, e.mod_text)).size(12.5).color(pal.muted));
-                ui.add_space(10.0);
-                if let Some(tex) = pv_tex {
-                    let size = tex.size_vec2();
-                    let scale = (608.0 / size.x).min(420.0 / size.y).min(2.0);
-                    ui.vertical_centered(|ui| {
-                        ui.add(egui::Image::new(&tex).fit_to_exact_size(size * scale).rounding(egui::Rounding::same(10.0)));
-                    });
-                } else if archive::is_archive(&e.path) {
-                    // Cached by path: parse once, paint many frames.
-                    let stale = self.quicklook_archive.as_ref()
-                        .map(|(p, _)| p != &e.path).unwrap_or(true);
-                    if stale {
-                        let lines = archive::list_archive(&e.path).map(|list| {
-                            let mut v: Vec<String> = list.iter().take(300)
-                                .map(|item| format!("{}  {}", if item.is_dir { "📁" } else { "📄" }, item.inner))
-                                .collect();
-                            if list.len() > 300 { v.push(format!("… and {} more", list.len() - 300)); }
-                            v
-                        });
-                        self.quicklook_archive = Some((e.path.clone(), lines));
-                    }
-                    match &self.quicklook_archive.as_ref().unwrap().1 {
-                        Ok(lines) => {
-                            egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
-                                for line in lines {
-                                    ui.label(egui::RichText::new(line).monospace().size(12.0).color(pal.muted));
-                                }
-                            });
-                        }
-                        Err(err) => { ui.label(egui::RichText::new(err).color(pal.danger)); }
-                    }
-                } else if let Some(text) = pv_text {
-                    egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
-                        ui.label(egui::RichText::new(truncate_to(&text, 8000)).monospace().size(12.0).color(pal.muted));
-                    });
-                } else {
-                    ui.vertical_centered(|ui| {
-                        let (r, _) = ui.allocate_exact_size(egui::vec2(96.0, 96.0), egui::Sense::hover());
-                        draw_badge(ui.painter(), r, e.cat, self.settings.dark);
-                        ui.add_space(8.0);
-                        ui.label(egui::RichText::new(if e.is_dir { "Folder — Enter to open" } else { "No preview available — Enter to open" }).color(pal.muted));
-                    });
-                }
-
-            });
-        if close { self.quicklook = None; }
     }
 
     fn sidebar_row(
@@ -5667,10 +6396,6 @@ impl App {
                 acts.borrow_mut().push(Act::NewTabPath(path.clone()));
                 ui.close_menu();
             }
-            if ui.button("Copy path").clicked() {
-                acts.borrow_mut().push(Act::CopyPath(path.clone()));
-                ui.close_menu();
-            }
         });
         if resp.clicked() {
             acts.borrow_mut().push(Act::Navigate(path));
@@ -5693,7 +6418,7 @@ impl App {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if icon_button(ui, pal, "×", "Hide preview", true).clicked() {
                     self.settings.preview = false;
-                    save_settings(&self.settings);
+                    self.save_settings_now();
                 }
             });
         });
@@ -5853,9 +6578,6 @@ impl App {
                     acts.borrow_mut().push(Act::Open(ei));
                 }
             }
-            if ui.button("Copy path").clicked() {
-                acts.borrow_mut().push(Act::CopyPath(e.path.clone()));
-            }
             if ui.button("Properties").clicked() {
                 if let Some(&ei) = self
                     .display
@@ -5936,7 +6658,7 @@ impl App {
                     && self.entries.iter().any(|e| e.hidden)
                     && ui.button("Show hidden files").clicked() {
                     self.settings.hidden = true;
-                    save_settings(&self.settings);
+                    self.save_settings_now();
                     self.refilter();
                 }
                 if !self.searching && self.filter_text.is_empty() {
@@ -5978,6 +6700,78 @@ impl App {
             .request_repaint_after(Duration::from_millis(33));
     }
 
+    /// Rubber-band selection state machine, run at the top of main_pane
+    /// using last frame's captured geometry. A drag that starts on empty
+    /// space selects every item the band touches; Ctrl/Shift adds to the
+    /// existing selection. Drags starting on an item are left to
+    /// click/drag-and-drop.
+    fn rubber_update(&mut self, ctx: &egui::Context) {
+        self.rubber_band = None;
+        if !matches!(self.dialog, Dialog::None) || self.palette.is_some() || self.display.is_empty() {
+            self.rubber = None;
+            return;
+        }
+        let (pressed, down, released, pos, additive) = ctx.input(|i| (
+            i.pointer.primary_pressed(),
+            i.pointer.primary_down(),
+            i.pointer.primary_released(),
+            i.pointer.interact_pos(),
+            i.modifiers.ctrl || i.modifiers.shift,
+        ));
+        if pressed {
+            // A finished drag's click-suppression only applies to the
+            // release that ended it, not to a later fresh click.
+            self.rubber_just_finished = false;
+        }
+        if pressed && self.rubber.is_none() {
+            if let (Some(geom), Some(pos)) = (&self.rubber_geom, pos) {
+                if geom.viewport.contains(pos) && !rubber_origin_on_item(geom, pos, self.display.len()) {
+                    self.rubber = Some(RubberDrag {
+                        start: pos,
+                        base: self.selected.clone(),
+                        additive,
+                        moved: false,
+                    });
+                }
+            }
+        }
+        // Take the drag out while mutating selection, then put it back.
+        if let Some(mut drag) = self.rubber.take() {
+            if down {
+                if let Some(pos) = pos {
+                    if drag.start.distance(pos) > 4.0 { drag.moved = true; }
+                    if drag.moved {
+                        let band = egui::Rect::from_two_pos(drag.start, pos);
+                        self.rubber_band = Some(band);
+                        if let Some(geom) = self.rubber_geom.clone() {
+                            let positions = rubber_positions(&geom, band, self.display.len());
+                            let mut sel: HashSet<PathBuf> = if drag.additive {
+                                drag.base.clone()
+                            } else {
+                                HashSet::new()
+                            };
+                            for p in &positions {
+                                sel.insert(self.entries[self.display[*p]].path.clone());
+                            }
+                            self.selected = sel;
+                            self.anchor = positions.first().copied();
+                            self.refresh_sel_stats();
+                        }
+                    }
+                }
+            }
+            if released {
+                if drag.moved {
+                    self.rubber_just_finished = true;
+                    self.update_preview();
+                }
+                self.rubber_band = None;
+            } else {
+                self.rubber = Some(drag);
+            }
+        }
+    }
+
     fn main_pane(
         &mut self,
         ui: &mut egui::Ui,
@@ -5985,12 +6779,14 @@ impl App {
         acts: &std::cell::RefCell<Vec<Act>>,
     ) {
         let ctx = ui.ctx().clone();
+        self.rubber_update(&ctx);
         let loading_long = self.loading
             && self
                 .loading_since
                 .map(|t| t.elapsed() > Duration::from_millis(150))
                 .unwrap_or(false);
         if self.display.is_empty() {
+            self.rubber_geom = None;
             if loading_long {
                 self.skeleton_rows(ui, pal);
             } else if !self.loading {
@@ -6012,6 +6808,9 @@ impl App {
         }
 
         let avail_w = ui.available_width();
+        // Full pane rect: rubber-band may start in the empty space below
+        // a short list/grid, which is outside the scroll viewport.
+        let pane_rect = ui.available_rect_before_wrap();
         let compact = self.settings.compact;
         if !self.settings.grid {
             // ---- List view ------------------------------------------------
@@ -6132,7 +6931,7 @@ impl App {
             };
             let total_rows = rows.as_ref().map(|r| r.len()).unwrap_or(total);
             scroll = scroll.max_height((total_rows as f32 * row_h + 8.0).min(pane_h));
-            scroll.show_rows(ui, row_h, total_rows, |ui, range| {
+            let scroll_out = scroll.show_rows(ui, row_h, total_rows, |ui, range| {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 for row_idx in range {
                     let display_pos = match rows.as_ref().map(|r| &r[row_idx]) {
@@ -6326,6 +7125,21 @@ impl App {
                     });
                 }
             });
+            let mut viewport = scroll_out.inner_rect;
+            viewport.set_bottom(viewport.bottom().max(pane_rect.bottom()));
+            self.rubber_geom = Some(RubberGeom {
+                viewport,
+                offset_y: scroll_out.state.offset.y,
+                grid: false,
+                row_h,
+                cell_w: 0.0,
+                cols: 1,
+                total_rows,
+                row_map: rows.as_ref().map(|rs| rs.iter().map(|r| match r {
+                    RowKind::Header(_) => None,
+                    RowKind::Item(pos) => Some(*pos),
+                }).collect()),
+            });
         } else {
             // ---- Grid view --------------------------------------------------
             let gm = grid_metrics(compact);
@@ -6343,7 +7157,7 @@ impl App {
                     ((pos / cols) as f32 * cell_h - 120.0).max(0.0),
                 );
             }
-            scroll.show_rows(ui, cell_h, total_rows, |ui, range| {
+            let scroll_out = scroll.show_rows(ui, cell_h, total_rows, |ui, range| {
                 ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
                 for row in range {
                     ui.horizontal(|ui| {
@@ -6485,6 +7299,18 @@ impl App {
                     });
                 }
             });
+            let mut viewport = scroll_out.inner_rect;
+            viewport.set_bottom(viewport.bottom().max(pane_rect.bottom()));
+            self.rubber_geom = Some(RubberGeom {
+                viewport,
+                offset_y: scroll_out.state.offset.y,
+                grid: true,
+                row_h: cell_h,
+                cell_w,
+                cols,
+                total_rows,
+                row_map: None,
+            });
         }
         // Empty space below rows: right-click menu, drop target,
         // click clears selection — like Explorer/Nemo.
@@ -6497,9 +7323,10 @@ impl App {
             let _ = rect;
             let cwd_bg = self.cwd.clone();
             resp.context_menu(|ui| Self::background_context_menu(ui, acts, &cwd_bg));
-            if resp.clicked() {
+            if resp.clicked() && !self.rubber_just_finished {
                 self.clear_selection();
             }
+            self.rubber_just_finished = false;
             if let Some(payload) = resp.dnd_release_payload::<DragPayload>() {
                 acts.borrow_mut().push(Act::Drop {
                     paths: payload.paths.clone(),
@@ -6507,6 +7334,12 @@ impl App {
                     copy: ui.input(|i| i.modifiers.ctrl),
                 });
             }
+        }
+        if let Some(band) = self.rubber_band {
+            let fill = egui::Color32::from_rgba_unmultiplied(
+                pal.accent.r(), pal.accent.g(), pal.accent.b(), 36);
+            ui.painter().rect_filled(band, 2.0, fill);
+            ui.painter().rect_stroke(band, 2.0, egui::Stroke::new(1.0_f32, pal.accent));
         }
     }
 }
@@ -6576,10 +7409,10 @@ impl App {
                                     && ui.input(|i| i.key_pressed(egui::Key::Enter)))
                             {
                                 let new_name = text.trim();
-                                if !new_name.is_empty() && !new_name.contains('/') {
+                                if !new_name.is_empty() && !new_name.contains('/') && new_name != "." && new_name != ".." {
                                     if let Some(parent) = path.parent() {
                                         let dst = parent.join(new_name);
-                                        if dst.exists() && dst != path {
+                                        if dst.symlink_metadata().is_ok() && dst != path {
                                             self.toast(
                                                 format!(
                                                     "Cannot rename: {new_name} already exists"
@@ -6658,7 +7491,7 @@ impl App {
                                     && ui.input(|i| i.key_pressed(egui::Key::Enter)))
                             {
                                 let name = text.trim();
-                                if !name.is_empty() && !name.contains('/') {
+                                if !name.is_empty() && !name.contains('/') && name != "." && name != ".." {
                                     let target = self.active_cwd().join(name);
                                     match fs::create_dir(&target) {
                                         Ok(()) => {
@@ -6721,16 +7554,16 @@ impl App {
                                     && ui.input(|i| i.key_pressed(egui::Key::Enter)))
                             {
                                 let name = text.trim();
-                                if !name.is_empty() && !name.contains('/') {
+                                if !name.is_empty() && !name.contains('/') && name != "." && name != ".." {
                                     let target = self.active_cwd().join(name);
-                                    if target.exists() {
+                                    if target.symlink_metadata().is_ok() {
                                         self.toast(
                                             format!("Cannot create: {name} already exists"),
                                             ToastKind::Error,
                                         );
                                     } else {
-                                        match fs::File::create(&target) {
-                                            Ok(_) => {
+                                        match create_new_file(&target) {
+                                            Ok(()) => {
                                                 self.toast(
                                                     format!("Created file {name}"),
                                                     ToastKind::Ok,
@@ -6741,7 +7574,7 @@ impl App {
                                                 });
                                             }
                                             Err(e) => self.toast(
-                                                format!("Create failed: {}", friendly_error(&e)),
+                                                format!("Create failed: {e}"),
                                                 ToastKind::Error,
                                             ),
                                         }
@@ -7399,6 +8232,246 @@ impl App {
                     self.dialog = Dialog::UndoHistory;
                 }
             }
+            Dialog::Compress { paths, dest_dir, mut name, mut format, mut level,
+                               mut password, mut confirm, mut show_password,
+                               mut split, mut split_mb } => {
+                let mut open = true;
+                let mut close = false;
+                let fmt = archive::CompressFormat::from_index(format)
+                    .unwrap_or(archive::CompressFormat::Zip);
+                egui::Window::new("Compress")
+                    .collapsible(false).resizable(false)
+                    .movable(true)
+                    .default_pos(ctx.screen_rect().center() - egui::vec2(240.0, 260.0))
+                    .open(&mut open)
+                    .show(ctx, |ui| {
+                        ui.set_min_width(460.0);
+                        ui.label(egui::RichText::new(format!(
+                            "{} item(s) into {}", paths.len(), dest_dir.display()
+                        )).size(12.5).color(pal.muted));
+                        ui.add_space(8.0);
+                        // Name + live extension
+                        ui.horizontal(|ui| {
+                            ui.label("Name:");
+                            let edit_id = egui::Id::new("compress_name_edit");
+                            let resp = ui.add_sized([320.0, 32.0],
+                                egui::TextEdit::singleline(&mut name).id(edit_id)
+                                    .vertical_align(egui::Align::Center));
+                            dialog_focus_select(ctx, &resp, edit_id, 0, name.chars().count());
+                            ui.label(egui::RichText::new(fmt.extension()).color(pal.muted));
+                        });
+                        ui.add_space(6.0);
+                        // Format dropdown (real formats only)
+                        ui.horizontal(|ui| {
+                            ui.label("Format:");
+                            egui::ComboBox::from_id_salt("compress_format")
+                                .selected_text(fmt.label())
+                                .width(140.0)
+                                .show_ui(ui, |ui| {
+                                    for f in archive::CompressFormat::ALL {
+                                        if ui.selectable_label(format == f.index(), f.label()).clicked() {
+                                            format = f.index();
+                                        }
+                                    }
+                                    if archive::rar_tool_installed() {
+                                        // RAR compression is proprietary:
+                                        // extract-only, shown disabled.
+                                        ui.add_enabled(false, egui::Button::new(
+                                            "RAR — extract only (proprietary)"));
+                                    }
+                                });
+                        });
+                        ui.add_space(6.0);
+                        // Level
+                        let level_label = match level {
+                            0 => if matches!(fmt, archive::CompressFormat::Zip | archive::CompressFormat::SevenZip) {
+                                "0 — Store (no compression, fastest)"
+                            } else { "0 — Fastest" },
+                            1 => "1 — Fast",
+                            6 => "6 — Normal",
+                            9 => "9 — Maximum (slow)",
+                            _ => "",
+                        };
+                        ui.horizontal(|ui| {
+                            ui.label("Level:");
+                            let mut lvl = level as i32;
+                            ui.spacing_mut().slider_width = 190.0;
+                            let slider = egui::Slider::new(&mut lvl, 0..=9)
+                                .show_value(false);
+                            if ui.add_enabled(fmt != archive::CompressFormat::Tar, slider).changed() {
+                                level = lvl.clamp(0, 9) as u8;
+                            }
+                            ui.label(if fmt == archive::CompressFormat::Tar {
+                                "TAR does not compress".to_string()
+                            } else if level_label.is_empty() {
+                                format!("{level}")
+                            } else {
+                                level_label.to_string()
+                            });
+                        });
+                        ui.add_space(6.0);
+                        // Password
+                        let pw_supported = fmt.supports_password();
+                        ui.horizontal(|ui| {
+                            ui.label("Password:");
+                            ui.add_enabled(pw_supported, egui::TextEdit::singleline(&mut password)
+                                .password(!show_password)
+                                .hint_text(if pw_supported { "optional" } else { "not supported for this format" })
+                                .desired_width(220.0));
+                            ui.add_enabled(pw_supported,
+                                egui::Checkbox::new(&mut show_password, "Show"));
+                        });
+                        if pw_supported && !password.is_empty() {
+                            ui.horizontal(|ui| {
+                                ui.label("Confirm:  ");
+                                ui.add(egui::TextEdit::singleline(&mut confirm)
+                                    .password(!show_password)
+                                    .hint_text("repeat password")
+                                    .desired_width(220.0));
+                            });
+                        }
+                        ui.add_space(6.0);
+                        // Split
+                        let split_supported = fmt.supports_split();
+                        ui.horizontal(|ui| {
+                            ui.add_enabled(split_supported,
+                                egui::Checkbox::new(&mut split, "Split into parts of"));
+                            ui.add_enabled(split_supported && split,
+                                egui::TextEdit::singleline(&mut split_mb).desired_width(70.0));
+                            ui.label(if split_supported { "MB" } else { "MB (not supported for this format)" });
+                        });
+                        ui.add_space(8.0);
+                        // Warnings / validation
+                        ui.label(egui::RichText::new(fmt.warning()).size(12.5).color(pal.muted));
+                        let opts_preview = archive::CompressOptions {
+                            format: fmt,
+                            level,
+                            password: if pw_supported && !password.is_empty() {
+                                Some(password.clone())
+                            } else { None },
+                            split_mb: if split_supported && split {
+                                split_mb.trim().parse::<u64>().ok().filter(|v| *v > 0)
+                            } else { None },
+                        };
+                        let mut error: Option<String> = None;
+                        let clean_name = strip_archive_ext(name.trim()).trim().to_string();
+                        if clean_name.is_empty() || clean_name.contains('/') {
+                            error = Some("Give the archive a valid name (no /).".into());
+                        } else if pw_supported && !password.is_empty() && password != confirm {
+                            error = Some("Passwords do not match.".into());
+                        } else if split_supported && split && opts_preview.split_mb.is_none() {
+                            error = Some("Split size must be a whole number of MB, at least 1.".into());
+                        } else if let Some(hint) = fmt.missing_tool_hint(&opts_preview) {
+                            error = Some(hint);
+                        }
+                        if pw_supported && !password.is_empty() {
+                            ui.label(egui::RichText::new(
+                                "Note: 7-Zip receives the password as a command argument, so other users on this computer could see it in the process list while compressing. Forgotten passwords cannot be recovered."
+                            ).size(12.5).color(pal.muted));
+                        }
+                        if error.is_none() {
+                            let dest = unique_archive_dest(&dest_dir, &clean_name, fmt, split && split_supported);
+                            let wanted = dest_dir.join(format!("{clean_name}{}", fmt.extension()));
+                            if dest != wanted {
+                                ui.label(egui::RichText::new(format!(
+                                    "{} already exists — will create {} instead (nothing is overwritten).",
+                                    file_name_of(&wanted), file_name_of(&dest)
+                                )).size(12.5).color(pal.muted));
+                            }
+                        }
+                        if let Some(e) = &error {
+                            ui.label(egui::RichText::new(e).size(13.0).color(pal.danger));
+                        }
+                        ui.add_space(12.0);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let create = ui.add_enabled(error.is_none(),
+                                egui::Button::new(egui::RichText::new("Create").color(pal.on_accent))
+                                    .fill(pal.accent));
+                            if create.clicked() {
+                                let opts = opts_preview.clone();
+                                let paths = paths.clone();
+                                let dest_dir = dest_dir.clone();
+                                close = true;
+                                // start_compress needs &mut self; dialog
+                                // state is already taken out, so this is safe.
+                                self.start_compress(paths, dest_dir, &clean_name, opts);
+                            }
+                            if ui.button("Cancel").clicked() { close = true; }
+                        });
+                    });
+                if open && !close {
+                    self.dialog = Dialog::Compress {
+                        paths, dest_dir, name, format, level, password, confirm,
+                        show_password, split, split_mb,
+                    };
+                }
+            }
+            Dialog::ConnectServer { mut text } => {
+                let mut open = true;
+                let mut close = false;
+                egui::Window::new("Connect to Server")
+                    .collapsible(false).resizable(false).movable(true)
+                    .default_pos(ctx.screen_rect().center() - egui::vec2(210.0, 150.0))
+                    .open(&mut open)
+                    .show(ctx, |ui| {
+                        ui.set_min_width(380.0);
+                        ui.label(egui::RichText::new("Server address").color(pal.muted).size(12.5));
+                        let edit_id = egui::Id::new("connect_edit");
+                        let resp = ui.add_sized([380.0, 34.0],
+                            egui::TextEdit::singleline(&mut text).id(edit_id)
+                                .hint_text("smb://server/share")
+                                .vertical_align(egui::Align::Center));
+                        dialog_focus_select(ctx, &resp, edit_id, text.chars().count(), text.chars().count());
+                        ui.add_space(4.0);
+                        ui.label(egui::RichText::new("smb://  sftp://  ftp://  dav://")
+                            .color(pal.faint).size(12.0));
+                        ui.add_space(8.0);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let go = ui.add(egui::Button::new(
+                                egui::RichText::new("Connect").color(pal.on_accent)).fill(pal.accent)).clicked()
+                                || (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+                            if go {
+                                match server_uri(&text) {
+                                    Some(uri) => {
+                                        let tx = self.tx.clone();
+                                        self.toast(format!("Connecting to {uri}\u{2026}"), ToastKind::Info);
+                                        std::thread::spawn(move || {
+                                            // gio mount may prompt via GVfs agent;
+                                            // never block the UI thread on it.
+                                            let out = Command::new("gio").arg("mount").arg(&uri)
+                                                .stdin(Stdio::null()).output();
+                                            match out {
+                                                Ok(o) if o.status.success() => {
+                                                    let _ = tx.send(Msg::Toast {
+                                                        label: format!("Connected to {uri}"), error: false });
+                                                    let _ = tx.send(Msg::NavigateTo(gvfs_dir()));
+                                                }
+                                                Ok(o) => {
+                                                    let err = String::from_utf8_lossy(&o.stderr);
+                                                    let msg = err.lines().next().unwrap_or("mount failed").to_string();
+                                                    let _ = tx.send(Msg::Toast {
+                                                        label: format!("Could not connect: {msg}"), error: true });
+                                                }
+                                                Err(e) => {
+                                                    let _ = tx.send(Msg::Toast {
+                                                        label: format!("gio not available: {e}"), error: true });
+                                                }
+                                            }
+                                        });
+                                        close = true;
+                                    }
+                                    None => self.toast(
+                                        "Use smb://, sftp://, ftp:// or dav:// plus a server",
+                                        ToastKind::Error),
+                                }
+                            }
+                            if ui.button("Cancel").clicked() { close = true; }
+                        });
+                    });
+                if open && !close {
+                    self.dialog = Dialog::ConnectServer { text };
+                }
+            }
             Dialog::Help => {
                 let mut open = true;
                 let mut close = false;
@@ -7417,7 +8490,7 @@ impl App {
                             ("Ctrl+Shift+T", "Reopen closed tab"),
                             ("Ctrl+P", "Command palette"),
                             ("Ctrl+Shift+V", "Toggle preview pane"),
-                            ("Space", "Quick Look (←/→ to browse)"),
+                            ("Space", "Toggle Preview drawer"),
                             ("F3 / Ctrl+Shift+D", "Dual pane on/off"),
                             ("F6 / Tab", "Switch active pane"),
                             ("Ctrl+Shift+C / M", "Copy / move to other pane"),
@@ -7515,10 +8588,10 @@ fn main() -> eframe::Result<()> {
                 println!("astro-files {VERSION}");
                 return Ok(());
             }
-            "--grid" => settings.grid = true,
+            "--grid" => { settings.grid = true; settings.view_forced = true; }
             "--light" => settings.dark = false,
             "--dark" => settings.dark = true,
-            "--compact" => settings.compact = true,
+            "--compact" => { settings.compact = true; settings.view_forced = true; }
             "--no-preview" => settings.preview = false,
             "--screenshot" => {
                 if let Some(p) = args.get(i + 1) {
@@ -7589,6 +8662,15 @@ fn main() -> eframe::Result<()> {
         i += 1;
     }
 
+    // Single instance (screenshot mode bypasses: proof runs are separate).
+    let _instance_lock = if screenshot.is_none() {
+        match single_instance(&start) {
+            Instance::Primary(lock) => lock,
+            Instance::Secondary => return Ok(()),
+        }
+    } else {
+        None
+    };
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1240.0, 780.0])
         .with_min_inner_size([760.0, 460.0])
@@ -7823,6 +8905,82 @@ mod tests {
     }
 
     #[test]
+    fn natural_sort_file2_before_file10() {
+        use std::cmp::Ordering::*;
+        assert_eq!(natural_cmp("file2", "file10"), Less);
+        assert_eq!(natural_cmp("file10", "file2"), Greater);
+        assert_eq!(natural_cmp("a01b2", "a1b10"), Less);
+        assert_eq!(natural_cmp("same", "same"), Equal);
+        let mut v = vec![entry("file10.txt", false, 1), entry("file2.txt", false, 1),
+                         entry("file1.txt", false, 1)];
+        sort_entries(&mut v, SortKey::Name, true, false);
+        assert_eq!(v.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+                   ["file1.txt", "file2.txt", "file10.txt"]);
+    }
+
+    #[test]
+    fn toolbar_search_centred() {
+        for w in [1100.0f32, 1216.0, 1600.0] {
+            let (search_w, address_w) = toolbar_layout(w);
+            assert_eq!(search_w, 340.0);
+            // nav 156 + address + spacing 4 + half search == toolbar centre
+            let centre = 114.0 + address_w + 4.0 + search_w / 2.0;
+            assert!((centre - w / 2.0).abs() <= 1.0, "w={w} centre={centre}");
+        }
+        let (sw, aw) = toolbar_layout(760.0);
+        assert!(sw >= 168.0 && aw >= 160.0);
+    }
+
+    #[test]
+    fn palette_is_grey_with_wcag_text() {
+        fn lum(c: egui::Color32) -> f64 {
+            let f = |v: u8| { let v = v as f64 / 255.0;
+                if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) } };
+            0.2126 * f(c.r()) + 0.7152 * f(c.g()) + 0.0722 * f(c.b())
+        }
+        fn contrast(a: egui::Color32, b: egui::Color32) -> f64 {
+            let (x, y) = (lum(a), lum(b));
+            (x.max(y) + 0.05) / (x.min(y) + 0.05)
+        }
+        for dark in [true, false] {
+            let p = palette(dark);
+            for c in [p.bg, p.panel, p.sidebar, p.surface, p.surface2, p.border,
+                      p.text, p.muted, p.faint, p.accent, p.hover, p.selected] {
+                let (mx, mn) = (c.r().max(c.g()).max(c.b()), c.r().min(c.g()).min(c.b()));
+                assert!(mx - mn <= 8, "not grey: {c:?} dark={dark}");
+            }
+            for bg in [p.bg, p.panel, p.sidebar, p.surface, p.selected] {
+                assert!(contrast(p.text, bg) >= 4.5, "text contrast dark={dark}");
+                assert!(contrast(p.muted, bg) >= 4.5, "muted contrast dark={dark} bg={bg:?}");
+            }
+            assert!(contrast(p.on_accent, p.accent) >= 4.5);
+        }
+        assert!(palette(true).bg.r() <= 0x0b, "dark must be darker");
+    }
+
+    #[test]
+    fn server_uri_schemes() {
+        assert_eq!(server_uri("smb://nas/share").as_deref(), Some("smb://nas/share"));
+        assert_eq!(server_uri("sftp://host").as_deref(), Some("sftp://host"));
+        assert_eq!(server_uri("dav://host/dav").as_deref(), Some("dav://host/dav"));
+        assert_eq!(server_uri("nas/share").as_deref(), Some("smb://nas/share"));
+        assert_eq!(server_uri("http://x"), None);
+        assert_eq!(server_uri("smb://"), None);
+        assert_eq!(server_uri("  "), None);
+    }
+
+    #[test]
+    fn single_instance_lock_excludes_second() {
+        let path = std::env::temp_dir().join(format!("astro-lock-test-{}.lock", std::process::id()));
+        let first = try_lock(&path);
+        assert!(first.is_some());
+        assert!(try_lock(&path).is_none(), "second lock must fail while held");
+        drop(first);
+        assert!(try_lock(&path).is_some(), "lock frees on drop");
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
     fn date_format_epoch_and_known() {
         assert_eq!(format_time(UNIX_EPOCH, 0), "1970-01-01 00:00");
         let t = UNIX_EPOCH + Duration::from_secs(1_798_156_800);
@@ -7979,4 +9137,176 @@ mod tests {
         // 2.4.2: hash-verify must stay OFF by default (blocked popup).
         assert!(!s.verify_copy);
     }
+    fn tmpdir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("astro-main-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn unique_dest_and_create_new_see_broken_symlinks() {
+        let base = tmpdir("unique");
+        std::os::unix::fs::symlink(base.join("nowhere"), base.join("a.txt")).unwrap();
+        assert_eq!(unique_dest(&base, "a.txt"), base.join("a (copy).txt"));
+        std::os::unix::fs::symlink(base.join("nowhere"), base.join("a (copy).txt")).unwrap();
+        assert_eq!(unique_dest(&base, "a.txt"), base.join("a (copy 2).txt"));
+        assert!(create_new_file(&base.join("a.txt")).is_err(), "broken symlink blocks create");
+        assert_eq!(fs::read_link(base.join("a.txt")).unwrap(), base.join("nowhere"));
+        create_new_file(&base.join("new.txt")).unwrap();
+        fs::write(base.join("new.txt"), b"keep").unwrap();
+        assert!(create_new_file(&base.join("new.txt")).is_err());
+        assert_eq!(fs::read(base.join("new.txt")).unwrap(), b"keep", "never truncated");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn move_path_refuses_existing_and_non_exdev_failure() {
+        let base = tmpdir("movepath");
+        let src = base.join("src.txt"); fs::write(&src, b"new").unwrap();
+        let dst = base.join("dst.txt"); fs::write(&dst, b"old").unwrap();
+        assert!(move_path(&src, &dst).is_err());
+        assert_eq!(fs::read(&src).unwrap(), b"new");
+        assert_eq!(fs::read(&dst).unwrap(), b"old");
+        std::os::unix::fs::symlink(base.join("nowhere"), base.join("broken.txt")).unwrap();
+        assert!(move_path(&src, &base.join("broken.txt")).is_err());
+        assert_eq!(fs::read(&src).unwrap(), b"new");
+        // Non-EXDEV rename failure (parent is a file): no copy fallback,
+        // source untouched, nothing created.
+        let blocker = base.join("blocker"); fs::write(&blocker, b"x").unwrap();
+        assert!(move_path(&src, &blocker.join("child.txt")).is_err());
+        assert_eq!(fs::read(&src).unwrap(), b"new");
+        // Special file copy fallback refuses instead of opening the fifo.
+        let fifo = base.join("pipe");
+        let c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o644) }, 0);
+        assert!(copy_recursive(&fifo, &base.join("pipe-copy")).is_err());
+        assert!(!base.join("pipe-copy").exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn settle_backups_per_item_restore_and_keep_partial() {
+        let base = tmpdir("settle");
+        // Item 1 succeeded: backup deleted, new dst kept.
+        let b1 = base.join(".a.txt.astro-backup"); fs::write(&b1, b"old-a").unwrap();
+        let d1 = base.join("a.txt"); fs::write(&d1, b"new-a").unwrap();
+        // Item 2 failed with a partial new dst: original restored,
+        // partial kept aside, not deleted.
+        let b2 = base.join(".b.txt.astro-backup"); fs::write(&b2, b"old-b").unwrap();
+        let d2 = base.join("b.txt"); fs::write(&d2, b"partial-b").unwrap();
+        // Item 3 cancelled before landing: backup restored to empty dst.
+        let b3 = base.join(".c.txt.astro-backup"); fs::write(&b3, b"old-c").unwrap();
+        let d3 = base.join("c.txt");
+        let errors = settle_backups(vec![(b1.clone(), d1.clone(), true), (b2, d2.clone(), false), (b3, d3.clone(), false)]);
+        assert_eq!(fs::read(&d1).unwrap(), b"new-a");
+        assert!(!b1.exists());
+        assert_eq!(fs::read(&d2).unwrap(), b"old-b", "failed item's original restored");
+        assert_eq!(fs::read(base.join(".b.txt.astro-incomplete")).unwrap(), b"partial-b");
+        assert_eq!(fs::read(&d3).unwrap(), b"old-c");
+        assert!(errors.iter().any(|e| e.contains("incomplete")), "{errors:?}");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn prepare_replace_failure_leaves_dst_untouched() {
+        let base = tmpdir("prepare");
+        let dst = base.join("a.txt"); fs::write(&dst, b"original").unwrap();
+        // dest_dir does not exist -> backup rename must fail cleanly.
+        let missing = base.join("no-such-dir");
+        assert!(prepare_replace(&missing, &dst, "a.txt").is_err());
+        assert_eq!(fs::read(&dst).unwrap(), b"original", "never deleted as fallback");
+        let backup = prepare_replace(&base, &dst, "a.txt").unwrap();
+        assert_eq!(fs::read(&backup).unwrap(), b"original");
+        assert!(!dst.exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn undo_rename_and_move_refuse_overwrite() {
+        let base = tmpdir("undo");
+        let from = base.join("from.txt");
+        let to = base.join("to.txt"); fs::write(&to, b"renamed").unwrap();
+        // Broken symlink at the undo target blocks it; inverse is None.
+        std::os::unix::fs::symlink(base.join("nowhere"), &from).unwrap();
+        let (res, inverse) = execute_undo(&Undo::Rename { from: from.clone(), to: to.clone() });
+        assert!(res.is_err() && inverse.is_none());
+        assert_eq!(fs::read(&to).unwrap(), b"renamed");
+        assert_eq!(fs::read_link(&from).unwrap(), base.join("nowhere"));
+        fs::remove_file(&from).unwrap();
+        let (res, inverse) = execute_undo(&Undo::Rename { from: from.clone(), to: to.clone() });
+        assert!(res.is_ok() && inverse.is_some());
+        assert_eq!(fs::read(&from).unwrap(), b"renamed");
+        // Move undo validates ALL pairs before moving any.
+        let cur1 = base.join("cur1.txt"); fs::write(&cur1, b"1").unwrap();
+        let cur2 = base.join("cur2.txt"); fs::write(&cur2, b"2").unwrap();
+        let orig1 = base.join("orig1.txt");
+        let orig2 = base.join("orig2.txt"); fs::write(&orig2, b"occupied").unwrap();
+        let (res, inverse) = execute_undo(&Undo::Move {
+            pairs: vec![(orig1.clone(), cur1.clone()), (orig2.clone(), cur2.clone())],
+        });
+        assert!(res.is_err() && inverse.is_none());
+        assert!(cur1.exists() && cur2.exists(), "nothing moved when validation fails");
+        assert!(!orig1.exists());
+        assert_eq!(fs::read(&orig2).unwrap(), b"occupied");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn folder_views_roundtrip_upsert_and_cap() {
+        let v1 = FolderView { grid: true, compact: true, sort_key: SortKey::Size, sort_asc: false };
+        let v2 = FolderView { grid: false, compact: false, sort_key: SortKey::Name, sort_asc: true };
+        let views = vec![(PathBuf::from("/home/u/Pictures"), v1), (PathBuf::from("/home/u/My Docs"), v2)];
+        let text = serialize_folder_views(&views);
+        assert_eq!(parse_folder_views(&text), views);
+        // Garbage lines skipped, later entry for same path wins.
+        let text = format!("garbage\n{text}0\t1\tmodified\t1\t/home/u/Pictures\n");
+        let parsed = parse_folder_views(&text);
+        assert_eq!(parsed.len(), 2);
+        let pic = parsed.iter().find(|(p, _)| p == Path::new("/home/u/Pictures")).unwrap();
+        assert_eq!(pic.1.sort_key, SortKey::Modified);
+        assert!(!pic.1.grid && pic.1.compact);
+        // Cap keeps the most recent entries.
+        let mut many = Vec::new();
+        for i in 0..(FOLDER_VIEWS_CAP + 5) {
+            upsert_folder_view(&mut many, PathBuf::from(format!("/f{i}")), v2);
+        }
+        assert_eq!(many.len(), FOLDER_VIEWS_CAP);
+        assert_eq!(many[0].0, PathBuf::from("/f5"));
+    }
+
+    #[test]
+    fn rubber_band_list_and_grid_geometry() {
+        let list = RubberGeom {
+            viewport: egui::Rect::from_min_size(egui::pos2(0.0, 100.0), egui::vec2(800.0, 400.0)),
+            offset_y: 40.0, grid: false, row_h: 40.0, cell_w: 0.0, cols: 1,
+            total_rows: 10, row_map: None,
+        };
+        // Band covering screen y 100..180 = content y 40..120 = rows 1..2
+        // (edge on the row-3 boundary does not select row 3).
+        let band = egui::Rect::from_min_max(egui::pos2(10.0, 100.0), egui::pos2(300.0, 180.0));
+        assert_eq!(rubber_positions(&list, band, 10), vec![1, 2]);
+        assert!(rubber_origin_on_item(&list, egui::pos2(100.0, 120.0), 10));
+        // Below the last row (content y > 400) is empty space.
+        assert!(!rubber_origin_on_item(&list, egui::pos2(100.0, 100.0 + 400.0 - 40.0 + 5.0), 10));
+        // Grouped list: header row 0 maps to nothing.
+        let grouped = RubberGeom { offset_y: 0.0, row_map: Some(vec![None, Some(0), Some(1)]), total_rows: 3, ..list.clone() };
+        // Band over header row + first item row (screen y 100..180).
+        let band = egui::Rect::from_min_max(egui::pos2(0.0, 100.0), egui::pos2(300.0, 180.0));
+        assert_eq!(rubber_positions(&grouped, band, 2), vec![0]);
+        assert!(!rubber_origin_on_item(&grouped, egui::pos2(100.0, 120.0), 2), "header is empty space");
+
+        let grid = RubberGeom {
+            viewport: egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(400.0, 400.0)),
+            offset_y: 0.0, grid: true, row_h: 100.0, cell_w: 100.0, cols: 4,
+            total_rows: 3, row_map: None,
+        };
+        // Band over cols 1..2, rows 0..1 of 10 items.
+        let band = egui::Rect::from_min_max(egui::pos2(110.0, 10.0), egui::pos2(290.0, 190.0));
+        assert_eq!(rubber_positions(&grid, band, 10), vec![1, 2, 5, 6]);
+        assert!(rubber_origin_on_item(&grid, egui::pos2(150.0, 50.0), 10));
+        assert!(!rubber_origin_on_item(&grid, egui::pos2(97.0, 50.0), 10), "gap starts rubber-band");
+        assert!(!rubber_origin_on_item(&grid, egui::pos2(350.0, 250.0), 10), "past last item");
+    }
+
 }

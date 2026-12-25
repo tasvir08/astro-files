@@ -92,6 +92,13 @@ pub fn bulk_rename_execute(plan: &[(PathBuf, PathBuf, Option<String>)]) -> Resul
         }
         temps.push((src.clone(), tmp, dst.clone()));
     }
+    let src_set: HashSet<&Path> = temps.iter().map(|(src, _, _)| src.as_path()).collect();
+    for (_, _, dst) in &temps {
+        if dst.symlink_metadata().is_ok() && !src_set.contains(dst.as_path()) {
+            rollback(&temps, &[]);
+            return Err(format!("{} already exists; refusing to overwrite", dst.display()));
+        }
+    }
     let mut done: Vec<(PathBuf, PathBuf)> = Vec::new();
     for (src, tmp, dst) in &temps {
         if let Err(e) = fs::rename(tmp, dst) {
@@ -337,25 +344,36 @@ pub fn restore_trash(item: &TrashItem) -> Result<PathBuf, String> {
     let _ = fs::remove_file(&item.info_path);
     Ok(dest)
 }
-/// Restore most recently trashed items whose original path is in `originals`
-/// (used for undo-trash). Returns count restored.
-pub fn restore_by_originals(originals: &[PathBuf]) -> usize {
+/// Undo-trash restore with a strict no-overwrite rule: if anything —
+/// including a broken symlink — now occupies an original path, that item
+/// stays in Trash and is reported, never replaced or renamed around.
+/// Returns (restored originals, errors).
+pub fn restore_by_originals_report(originals: &[PathBuf]) -> (Vec<PathBuf>, Vec<String>) {
     restore_by_originals_from(&trash_items(), originals)
 }
 
-fn restore_by_originals_from(items: &[TrashItem], originals: &[PathBuf]) -> usize {
+fn restore_by_originals_from(items: &[TrashItem], originals: &[PathBuf]) -> (Vec<PathBuf>, Vec<String>) {
     let mut used: HashSet<&Path> = HashSet::new();
-    let mut n = 0;
+    let mut restored = Vec::new();
+    let mut errors = Vec::new();
     for orig in originals {
-        // Newest matching item not already restored in this call: undoing
-        // two deletions of the same path must restore both copies, not
-        // retry (and fail on) the same trash entry twice.
-        if let Some(item) = items.iter().find(|i| &i.original == orig && !used.contains(i.info_path.as_path())) {
-            used.insert(item.info_path.as_path());
-            if restore_trash(item).is_ok() { n += 1; }
+        if orig.symlink_metadata().is_ok() {
+            errors.push(format!("{} already exists; left in Trash", orig.display()));
+            continue;
+        }
+        // Newest matching item not already restored in this call.
+        match items.iter().find(|i| &i.original == orig && !used.contains(i.info_path.as_path())) {
+            Some(item) => {
+                used.insert(item.info_path.as_path());
+                match crate::move_path(&item.trashed_path, orig) {
+                    Ok(()) => { let _ = fs::remove_file(&item.info_path); restored.push(orig.clone()); }
+                    Err(e) => errors.push(format!("{}: {e}", orig.display())),
+                }
+            }
+            None => errors.push(format!("{} not found in Trash", orig.display())),
         }
     }
-    n
+    (restored, errors)
 }
 
 // ---------- Default file manager ----------
@@ -441,7 +459,7 @@ mod tests {
         assert_eq!(m[0].1, PathBuf::from("/media/user/My Drive\\x"));
     }
     #[test]
-    fn restore_duplicate_originals_restores_both() {
+    fn restore_duplicate_originals_never_overwrites() {
         let base = std::env::temp_dir().join(format!("astro-trash-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base); fs::create_dir_all(&base).unwrap();
         let original = base.join("doc.txt");
@@ -451,13 +469,23 @@ mod tests {
             TrashItem { name: name.into(), original: original.clone(), trashed_path: trashed, info_path: info, deletion_date: String::new() }
         };
         let items = vec![mk("doc.txt.2", b"newer"), mk("doc.txt.1", b"older")];
-        let n = restore_by_originals_from(&items, &[original.clone(), original.clone()]);
-        assert_eq!(n, 2, "both trashed copies must be restored");
-        // First restore lands on the original name, second gets a unique name.
-        let contents: Vec<Vec<u8>> = fs::read_dir(&base).unwrap().flatten()
-            .filter(|e| e.file_name().to_string_lossy().starts_with("doc"))
-            .map(|e| fs::read(e.path()).unwrap()).collect();
-        assert!(contents.iter().any(|c| c == b"newer") && contents.iter().any(|c| c == b"older"), "{contents:?}");
+        let (restored, errors) = restore_by_originals_from(&items, &[original.clone(), original.clone()]);
+        // First copy restores to the original name; the second must not
+        // overwrite it — it stays in Trash and is reported.
+        assert_eq!(restored.len(), 1);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(fs::read(&original).unwrap(), b"newer");
+        assert_eq!(fs::read(base.join("doc.txt.1")).unwrap(), b"older", "second copy kept in Trash");
+        // A broken symlink at the original path also blocks restore.
+        let orig2 = base.join("gone.txt");
+        std::os::unix::fs::symlink(base.join("nowhere"), &orig2).unwrap();
+        let trashed = base.join("gone.txt.1"); fs::write(&trashed, b"data").unwrap();
+        let info = base.join("gone.txt.1.trashinfo"); fs::write(&info, b"").unwrap();
+        let item = TrashItem { name: "gone.txt.1".into(), original: orig2.clone(), trashed_path: trashed.clone(), info_path: info, deletion_date: String::new() };
+        let (restored, errors) = restore_by_originals_from(&[item], &[orig2.clone()]);
+        assert!(restored.is_empty() && errors.len() == 1);
+        assert_eq!(fs::read_link(&orig2).unwrap(), base.join("nowhere"));
+        assert_eq!(fs::read(&trashed).unwrap(), b"data");
         let _ = fs::remove_dir_all(&base);
     }
     #[test]
@@ -503,6 +531,20 @@ mod tests {
         fs::write(base.join("real-git/HEAD"), "ref: refs/heads/feature-x\n").unwrap();
         fs::write(base.join(".git"), "gitdir: real-git\n").unwrap();
         assert_eq!(git_branch(&base), "feature-x");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn bulk_rename_execute_refuses_appeared_destination() {
+        let base = std::env::temp_dir().join(format!("astro-bulk4-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base); fs::create_dir_all(&base).unwrap();
+        let src = base.join("a.txt"); fs::write(&src, b"data").unwrap();
+        // Destination appeared after planning (broken symlink counts too).
+        std::os::unix::fs::symlink(base.join("nowhere"), base.join("b.txt")).unwrap();
+        let plan = vec![(src.clone(), base.join("b.txt"), None)];
+        assert!(bulk_rename_execute(&plan).is_err());
+        assert_eq!(fs::read(&src).unwrap(), b"data", "source rolled back");
+        assert_eq!(fs::read_link(base.join("b.txt")).unwrap(), base.join("nowhere"));
         let _ = fs::remove_dir_all(&base);
     }
 
