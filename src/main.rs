@@ -4369,7 +4369,7 @@ impl eframe::App for App {
                     ui.add_space(10.0);
                     ui.label(egui::RichText::new("BOOKMARKS").size(10.5).color(pal.faint).strong());
                     ui.add_space(4.0);
-                    let bookmarks = self.bookmarks.clone();
+                    let bookmarks: Vec<(String, PathBuf)> = self.bookmarks.iter().take(4).cloned().collect();
                     for (label, path) in bookmarks {
                         self.sidebar_row(ui, &pal, "🔖", &label, path, &acts);
                     }
