@@ -159,19 +159,19 @@ fn apply_theme(ctx: &egui::Context, dark: bool) {
     visuals.widgets.inactive.bg_fill = p.surface;
     visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, p.border);
     visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, p.text);
-    visuals.widgets.inactive.rounding = egui::Rounding::same(6.0);
+    visuals.widgets.inactive.rounding = egui::Rounding::same(8.0);
     visuals.widgets.hovered.bg_fill = p.hover;
     visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, p.border);
     visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, p.text);
-    visuals.widgets.hovered.rounding = egui::Rounding::same(6.0);
+    visuals.widgets.hovered.rounding = egui::Rounding::same(8.0);
     visuals.widgets.hovered.expansion = 0.0;
     visuals.widgets.active.bg_fill = p.selected;
     visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0_f32, p.accent);
     visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, p.text);
-    visuals.widgets.active.rounding = egui::Rounding::same(6.0);
+    visuals.widgets.active.rounding = egui::Rounding::same(8.0);
     visuals.widgets.active.expansion = 0.0;
     visuals.widgets.open.bg_fill = p.surface;
-    visuals.widgets.open.rounding = egui::Rounding::same(6.0);
+    visuals.widgets.open.rounding = egui::Rounding::same(8.0);
     visuals.window_rounding = egui::Rounding::same(12.0);
     visuals.menu_rounding = egui::Rounding::same(8.0);
     visuals.window_stroke = egui::Stroke::new(1.0_f32, p.border);
@@ -620,7 +620,7 @@ fn scan_dir(path: &Path, offset_secs: i64) -> Result<Vec<Entry>, String> {
 
 fn sort_entries(entries: &mut [Entry], key: SortKey, ascending: bool, folders_first: bool) {
     // No allocations in the comparator: name_lower is precomputed.
-    entries.sort_by(|a, b| {
+    entries.sort_unstable_by(|a, b| {
         if folders_first && a.is_dir != b.is_dir {
             return if a.is_dir {
                 std::cmp::Ordering::Less
@@ -630,8 +630,8 @@ fn sort_entries(entries: &mut [Entry], key: SortKey, ascending: bool, folders_fi
         }
         let ord = match key {
             SortKey::Name => a.name_lower.cmp(&b.name_lower),
-            SortKey::Size => a.size.cmp(&b.size),
-            SortKey::Modified => a.modified.cmp(&b.modified),
+            SortKey::Size => a.size.cmp(&b.size).then_with(|| a.name_lower.cmp(&b.name_lower)),
+            SortKey::Modified => a.modified.cmp(&b.modified).then_with(|| a.name_lower.cmp(&b.name_lower)),
             SortKey::Type => a.kind.cmp(&b.kind).then_with(|| a.name_lower.cmp(&b.name_lower)),
         };
         if ascending {
@@ -3309,8 +3309,10 @@ impl App {
                     let paths = self.active_selected_paths();
                     let dest = if self.active_pane == 0 { self.pane2.cwd.clone() } else { real_dir_of(&self.cwd) };
                     if !paths.is_empty() {
-                        self.clipboard = Some((paths, matches!(act, Act::MoveToOtherPane)));
-                        self.do_paste(dest, 0);
+                        // Explicit paths: the system clipboard must never
+                        // substitute different files here.
+                        let cut = matches!(act, Act::MoveToOtherPane);
+                        self.do_paste_explicit(dest, 0, Some((paths, cut)));
                     }
                 }
             }
@@ -4640,6 +4642,8 @@ impl eframe::App for App {
                     ui.spacing_mut().button_padding = egui::vec2(8.0, 8.5);
                     ui.menu_button(egui::RichText::new("⚙").size(15.0), |ui| {
                         ui.set_min_width(252.0);
+                        let max_h = (ui.ctx().screen_rect().height() - 130.0).clamp(280.0, 640.0);
+                        egui::ScrollArea::vertical().max_height(max_h).show(ui, |ui| {
                         ui.spacing_mut().item_spacing = egui::vec2(4.0, 2.0);
                         let mut changed = false;
                         // Clean sectioned settings: full-width toggle rows.
@@ -4709,6 +4713,7 @@ impl eframe::App for App {
                         if changed {
                             save_settings(&self.settings);
                         }
+                        });
                     })
                     .response
                     .on_hover_text("Settings");
@@ -5032,7 +5037,12 @@ impl eframe::App for App {
                         .inner_margin(egui::Margin::symmetric(14.0, 12.0)),
                 )
                 .show(ctx, |ui| {
-                    self.preview_pane(ui, &pal, &acts);
+                    egui::ScrollArea::vertical()
+                        .id_salt("preview_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            self.preview_pane(ui, &pal, &acts);
+                        });
                 });
         }
 
@@ -5441,11 +5451,15 @@ impl App {
         path: PathBuf,
         acts: &std::cell::RefCell<Vec<Act>>,
     ) {
-        let is_current = self.cwd == path;
+        // Highlight the place you are inside, not only exact matches
+        // (Home excluded: it is an ancestor of everything).
+        let is_current = self.cwd == path
+            || (path != home_dir() && path != Path::new("/") && self.cwd.starts_with(&path));
         let (rect, resp) = ui.allocate_exact_size(
             egui::vec2(ui.available_width(), 36.0),
             egui::Sense::click(),
         );
+        let resp = resp.on_hover_text(path.display().to_string());
         let drop_hover = resp.dnd_hover_payload::<DragPayload>().is_some();
         if is_current {
             ui.painter().rect_filled(rect, 9.0, pal.selected);
@@ -6741,9 +6755,11 @@ impl App {
                                 }
                             });
                         ui.add_space(10.0);
-                        if ui.button("Close").clicked() {
-                            close = true;
-                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.add_sized([96.0, 34.0], egui::Button::new("Close")).clicked() {
+                                close = true;
+                            }
+                        });
                     });
                 if open && !close {
                     self.dialog = Dialog::Properties { entry, lines };

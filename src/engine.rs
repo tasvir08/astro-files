@@ -65,7 +65,7 @@ fn scan_one(src: &Path, dst: PathBuf, tasks: &mut Vec<Task>, total: &mut u64, er
         match fs::read_dir(src) {
             Ok(rd) => {
                 let mut children: Vec<_> = rd.flatten().collect();
-                children.sort_by_key(|c| c.file_name());
+                children.sort_unstable_by(|a, b| a.file_name().cmp(&b.file_name()));
                 for c in children { scan_one(&c.path(), dst.join(c.file_name()), tasks, total, errors); }
             }
             // One unreadable subfolder must not abort the whole copy.
@@ -262,6 +262,10 @@ pub fn execute_plan(plan: Plan, ctl: &OpControl, on_progress: &(dyn Fn(ProgressS
     let done_bytes = Arc::new(AtomicU64::new(0));
     let done_files = Arc::new(AtomicU64::new(0));
     let current = Arc::new(Mutex::new(String::new()));
+    // Throttle current-file updates: coordinator reads it 10x/s, so
+    // 16 workers locking+allocating per small file is pure contention.
+    let current_at = Arc::new(AtomicU64::new(0));
+    let started = Instant::now();
     let (tx, rx) = crossbeam_channel::unbounded::<Task>();
     for t in work { let _ = tx.send(t); }
     drop(tx);
@@ -300,10 +304,18 @@ pub fn execute_plan(plan: Plan, ctl: &OpControl, on_progress: &(dyn Fn(ProgressS
         for _ in 0..workers {
             let rx = rx.clone(); let done_bytes = done_bytes.clone(); let done_files = done_files.clone();
             let current = current.clone(); let err_mu = &err_mu;
+            let current_at = current_at.clone();
             scope.spawn(move || {
                 while let Ok(t) = rx.recv() {
                     if !ctl.wait_if_paused() { break; }
-                    if let Ok(mut g) = current.lock() { *g = t.src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(); }
+                    {
+                        let now_ms = started.elapsed().as_millis() as u64;
+                        let last = current_at.load(Ordering::Relaxed);
+                        if now_ms.saturating_sub(last) >= 50
+                            && current_at.compare_exchange(last, now_ms, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+                            if let Ok(mut g) = current.lock() { *g = t.src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(); }
+                        }
+                    }
                     let r = match &t.kind {
                         TaskKind::File { size, mode, mtime } => copy_one_file(&t.src, &t.dst, *size, *mode, *mtime, &done_bytes, ctl),
                         TaskKind::Symlink { target } => {
