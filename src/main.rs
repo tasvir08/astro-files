@@ -207,6 +207,7 @@ struct Settings {
     sort_key: SortKey,
     sort_asc: bool,
     group: u8, // 0 none, 1 type, 2 date
+    verify_copy: bool, // hash-verify after copy (background, off default: slow)
 }
 
 impl Default for Settings {
@@ -222,6 +223,7 @@ impl Default for Settings {
             sort_key: SortKey::Name,
             sort_asc: true,
             group: 0,
+            verify_copy: false,
         }
     }
 }
@@ -258,6 +260,7 @@ fn load_settings() -> Settings {
                 "preview" => s.preview = b,
                 "sort_asc" => s.sort_asc = b,
                 "group" => s.group = v.trim().parse().unwrap_or(0),
+                "verify_copy" => s.verify_copy = b,
                 "sort" => {
                     s.sort_key = match v.trim() {
                         "size" => SortKey::Size,
@@ -285,7 +288,7 @@ fn save_settings(s: &Settings) {
         SortKey::Type => "type",
     };
     let text = format!(
-        "dark={}\ncompact={}\ngrid={}\nhidden={}\nfolders_first={}\npreview={}\nsort={}\nsort_asc={}\ngroup={}\n",
+        "dark={}\ncompact={}\ngrid={}\nhidden={}\nfolders_first={}\npreview={}\nsort={}\nsort_asc={}\ngroup={}\nverify_copy={}\n",
         s.dark as u8,
         s.compact as u8,
         s.grid as u8,
@@ -295,6 +298,7 @@ fn save_settings(s: &Settings) {
         sort,
         s.sort_asc as u8,
         s.group,
+        s.verify_copy as u8,
     );
     let _ = fs::write(path, text);
 }
@@ -427,6 +431,7 @@ enum Msg {
     DiskUsage { rows: Vec<(PathBuf, u64, bool)> },
     ArchiveListed { gen: u64, entries: Result<Vec<archive::ArchiveEntry>, String> },
     BenchmarkDone { text: String },
+    Toast { label: String, error: bool },
     Pane2Scan { cwd: PathBuf, entries: Vec<Entry> },
     Duplicates { groups: Vec<tools::DupGroup> },
     Checksum { path: PathBuf, result: Result<(String, String), String> },
@@ -1783,6 +1788,9 @@ impl App {
                         self.start_scan();
                     }
                 }
+                Msg::Toast { label, error } => {
+                    self.toast(label, if error { ToastKind::Error } else { ToastKind::Ok });
+                }
                 Msg::Thumb { path, img } => {
                     self.thumb_active = self.thumb_active.saturating_sub(1);
                     if thumb_uploads < 8 {
@@ -2287,6 +2295,7 @@ impl App {
             return;
         }
         self.pending_dest = Some(dest_dir.clone());
+        let verify_copy = self.settings.verify_copy;
         let internal = self.clipboard.clone();
         let tx = self.tx.clone();
         let ctl = engine::OpControl::new();
@@ -2386,23 +2395,10 @@ impl App {
             };
             let cancelled = errs.iter().any(|e| e == "cancelled");
             errs.retain(|e| e != "cancelled");
-            // Verify copy (not move: sources gone) byte-for-byte via hash.
-            if !cut && !cancelled && errs.is_empty() {
-                let _ = tx.send(Msg::OpProgress {
-                    label: "Verifying copy…".to_string(),
-                    frac: 1.0,
-                    snap: Some(engine::ProgressSnap {
-                        done_bytes: 0, total_bytes: 0,
-                        done_files: pairs.len() as u64, total_files: pairs.len() as u64,
-                        speed_bps: 0.0, eta_secs: None,
-                        current: "Verifying copy…".to_string(),
-                    }),
-                });
-                let mismatches = verify::verify_pairs(&pairs);
-                for m in mismatches.iter().take(5) {
-                    errors.push(format!("verify failed: {}", m.reason()));
-                }
-            }
+            // No hash-verify here by default: it re-read every byte and
+            // kept the progress box stuck at 100% long after copying.
+            // The engine already size-verifies each file before rename.
+            // Optional verify (Settings) runs in background AFTER OpDone.
             errors.extend(errs);
             // Backups: delete on success, restore on failure/cancel where dst missing.
             for (b, dst) in &backups {
@@ -2429,6 +2425,21 @@ impl App {
                 } else { None },
                 refresh: true,
             });
+            // Progress box is gone now. Optional hash verify runs
+            // detached and only toasts if something mismatches.
+            if verify_copy && !cut && !cancelled && errors.is_empty() {
+                let txv = tx.clone();
+                let vpairs = pairs.clone();
+                std::thread::spawn(move || {
+                    let mismatches = verify::verify_pairs(&vpairs);
+                    if mismatches.is_empty() {
+                        let _ = txv.send(Msg::Toast { label: "Copy verified OK".to_string(), error: false });
+                    } else {
+                        let reasons: Vec<String> = mismatches.iter().take(3).map(|m| m.reason()).collect();
+                        let _ = txv.send(Msg::Toast { label: format!("Verify failed: {}", reasons.join("; ")), error: true });
+                    }
+                });
+            }
         });
     }
 
@@ -4073,6 +4084,23 @@ impl eframe::App for App {
                 current: "holiday-video.mp4".to_string(),
             });
         }
+        // Demo conflict dialog + tabs for screenshot proof.
+        if self.screenshot.is_some() && std::env::var_os("ASTRO_DEMO_CONFLICT").is_some()
+            && matches!(self.dialog, Dialog::None) {
+            if self.tabs.len() < 3 {
+                let home = home_dir();
+                self.tabs = vec![
+                    Tab { cwd: home.clone(), back: Vec::new(), forward: Vec::new() },
+                    Tab { cwd: home.join("Downloads"), back: Vec::new(), forward: Vec::new() },
+                    Tab { cwd: home.join("Documents"), back: Vec::new(), forward: Vec::new() },
+                ];
+                self.active_tab = 1;
+            }
+            self.dialog = Dialog::ConfirmOverwrite {
+                conflicts: vec!["holiday-video.mp4".to_string(), "report.pdf".to_string(), "photos-backup.zip".to_string()],
+                pending: PendingPaste { paths: Vec::new(), cut: false, dest_dir: home_dir().join("Downloads") },
+            };
+        }
         // Screenshot proof mode: capture after the UI settles, write PPM, exit.
         if self.screenshot.is_some() && !self.screenshot_done {
             self.screenshot_frames += 1;
@@ -4108,102 +4136,100 @@ impl eframe::App for App {
         self.progress_popup(ctx, &pal);
 
         // ---- Tab bar ------------------------------------------------------
+        // Fixed 38px bar, 30px tabs centred in it. Tabs are painted into
+        // exact rects (no frame padding) so label, close x and + button
+        // share one baseline and nothing is clipped top/bottom.
         fixed_height_panel(true, "tabs2", TAB_BAR_H)
             .frame(
                 egui::Frame::none()
                     .fill(pal.sidebar)
-                    .inner_margin(egui::Margin {
-                        left: 10.0,
-                        right: 10.0,
-                        top: 7.0,
-                        bottom: 0.0,
-                    }),
+                    .inner_margin(egui::Margin { left: 8.0, right: 8.0, top: 4.0, bottom: 4.0 }),
             )
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    let tab_labels: Vec<String> = self
-                        .tabs
-                        .iter()
-                        .map(|t| {
-                            if t.cwd == home_dir() {
-                                "Home".to_string()
-                            } else {
-                                t.cwd
-                                    .file_name()
-                                    .map(|n| n.to_string_lossy().into_owned())
-                                    .unwrap_or_else(|| "/".to_string())
-                            }
-                        })
-                        .collect();
+                ui.allocate_ui_with_layout(
+                    egui::vec2(ui.available_width(), 30.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let tab_labels: Vec<String> = self.tabs.iter().map(|t| {
+                        if t.cwd == home_dir() { "Home".to_string() }
+                        else { t.cwd.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "/".to_string()) }
+                    }).collect();
                     let mut switch_to: Option<usize> = None;
                     let mut close_idx: Option<usize> = None;
+                    let mut pin_idx: Option<usize> = None;
                     for (i, label) in tab_labels.iter().enumerate() {
                         let active = i == self.active_tab;
-                        let label = if self.tabs.get(i).map(|t| self.pinned.contains(&t.cwd)).unwrap_or(false) {
-                            format!("📌 {label}")
-                        } else { label.clone() };
-                        let fill = if active { pal.surface2 } else { pal.sidebar };
-                        let resp = egui::Frame::none()
-                            .fill(fill)
-                            .rounding(egui::Rounding::same(11.0))
-                            .stroke(if active { egui::Stroke::new(1.0_f32, pal.accent) } else { egui::Stroke::new(1.0_f32, pal.border) })
-                            .inner_margin(egui::Margin::symmetric(14.0, 8.0))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 8.0;
-                                    let r = ui.add(
-                                        egui::Label::new(
-                                            egui::RichText::new(label.clone())
-                                                .size(14.0)
-                                                .color(if active {
-                                                    pal.text
-                                                } else {
-                                                    pal.muted
-                                                }),
-                                        )
-                                        .sense(egui::Sense::click()),
-                                    );
-                                    if r.clicked() {
-                                        switch_to = Some(i);
-                                    }
-                                    if r.secondary_clicked() {
-                                        if let Some(t) = self.tabs.get(i) {
-                                            let cwd = t.cwd.clone();
-                                            if !self.pinned.remove(&cwd) { self.pinned.insert(cwd); }
-                                            self.save_session_now();
-                                        }
-                                    }
-                                    if self.tabs.len() > 1 && !self.tabs.get(i).map(|t| self.pinned.contains(&t.cwd)).unwrap_or(false) {
-                                        let x = ui.add(
-                                            egui::Label::new(
-                                                egui::RichText::new("×")
-                                                    .size(11.0)
-                                                    .color(pal.faint),
-                                            )
-                                            .sense(egui::Sense::click()),
-                                        );
-                                        if x.clicked() {
-                                            close_idx = Some(i);
-                                        }
-                                    }
-                                });
-                            })
-                            .response;
-                        if resp.clicked() {
+                        let pinned = self.tabs.get(i).map(|t| self.pinned.contains(&t.cwd)).unwrap_or(false);
+                        let show_close = self.tabs.len() > 1 && !pinned;
+                        let tab_w = (64.0 + label.chars().count() as f32 * 7.2).clamp(124.0, 204.0);
+                        let (rect, resp) = ui.allocate_exact_size(egui::vec2(tab_w, 30.0), egui::Sense::click());
+                        let hovered = resp.hovered();
+                        let fill = if active { pal.surface2 } else if hovered { pal.hover } else { egui::Color32::TRANSPARENT };
+                        ui.painter().rect_filled(rect, egui::Rounding::same(8.0), fill);
+                        if active {
+                            // 2px accent underline, inset so it reads as one tab.
+                            let u = egui::Rect::from_min_max(egui::pos2(rect.left() + 10.0, rect.bottom() - 2.0), egui::pos2(rect.right() - 10.0, rect.bottom()));
+                            ui.painter().rect_filled(u, 1.0, pal.accent);
+                        }
+                        // Folder mark: small amber folder, vertically centred.
+                        let fc = egui::pos2(rect.left() + 15.0, rect.center().y);
+                        let fr = egui::Rect::from_center_size(egui::pos2(fc.x, fc.y + 1.0), egui::vec2(14.0, 10.0));
+                        ui.painter().rect_filled(fr, 2.0, rgb(0xd9, 0xa4, 0x41));
+                        let tab_r = egui::Rect::from_min_size(egui::pos2(fr.left(), fr.top() - 3.0), egui::vec2(7.0, 4.0));
+                        ui.painter().rect_filled(tab_r, 1.5, rgb(0xd9, 0xa4, 0x41));
+                        let text_max = ((tab_w - 58.0) / 7.0).max(4.0) as usize;
+                        let text = if pinned { format!("📌 {}", truncate_to(label, text_max.saturating_sub(2))) } else { truncate_to(label, text_max) };
+                        ui.painter().text(
+                            egui::pos2(rect.left() + 28.0, rect.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            text,
+                            egui::FontId::proportional(13.0),
+                            if active { pal.text } else { pal.muted },
+                        );
+                        if show_close {
+                            let cc = egui::pos2(rect.right() - 14.0, rect.center().y);
+                            let close_rect = egui::Rect::from_center_size(cc, egui::vec2(20.0, 20.0));
+                            if resp.hover_pos().map(|pos| close_rect.contains(pos)).unwrap_or(false) {
+                                ui.painter().circle_filled(cc, 9.0, pal.hover);
+                            }
+                            let col = if active || hovered { pal.muted } else { pal.faint };
+                            let st = egui::Stroke::new(1.5_f32, col);
+                            ui.painter().line_segment([egui::pos2(cc.x - 3.5, cc.y - 3.5), egui::pos2(cc.x + 3.5, cc.y + 3.5)], st);
+                            ui.painter().line_segment([egui::pos2(cc.x + 3.5, cc.y - 3.5), egui::pos2(cc.x - 3.5, cc.y + 3.5)], st);
+                            if resp.clicked() && resp.interact_pointer_pos().map(|pos| close_rect.contains(pos)).unwrap_or(false) {
+                                close_idx = Some(i);
+                            } else if resp.clicked() {
+                                switch_to = Some(i);
+                            }
+                        } else if resp.clicked() {
                             switch_to = Some(i);
                         }
+                        if resp.middle_clicked() && self.tabs.len() > 1 { close_idx = Some(i); }
+                        if resp.secondary_clicked() { pin_idx = Some(i); }
+                        let _ = resp.on_hover_text(self.tabs.get(i).map(|t| t.cwd.display().to_string()).unwrap_or_default());
                     }
-                    if icon_button(ui, &pal, "+", "New tab (Ctrl+T)", true).clicked() {
+                    // New-tab + : same 30px height, painted plus, centred.
+                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::click());
+                    if resp.hovered() { ui.painter().rect_filled(rect, egui::Rounding::same(8.0), pal.hover); }
+                    let c = rect.center();
+                    let st = egui::Stroke::new(1.8_f32, pal.muted);
+                    ui.painter().line_segment([egui::pos2(c.x - 5.0, c.y), egui::pos2(c.x + 5.0, c.y)], st);
+                    ui.painter().line_segment([egui::pos2(c.x, c.y - 5.0), egui::pos2(c.x, c.y + 5.0)], st);
+                    if resp.on_hover_text("New tab (Ctrl+T)").clicked() {
                         let cwd = self.cwd.clone();
                         self.new_tab(cwd);
                     }
-                    if let Some(i) = close_idx {
-                        self.close_tab(i);
-                    } else if let Some(i) = switch_to {
-                        self.switch_tab(i);
+                    if let Some(i) = pin_idx {
+                        if let Some(t) = self.tabs.get(i) {
+                            let cwd = t.cwd.clone();
+                            if !self.pinned.remove(&cwd) { self.pinned.insert(cwd); }
+                            self.save_session_now();
+                        }
                     }
-                });
+                    if let Some(i) = close_idx { self.close_tab(i); }
+                    else if let Some(i) = switch_to { self.switch_tab(i); }
+                    });
             });
 
         // ---- Toolbar ------------------------------------------------------
@@ -4460,6 +4486,9 @@ impl eframe::App for App {
                         if ui.checkbox(&mut self.settings.preview, "Preview pane").changed() {
                             changed = true;
                             self.update_preview();
+                        }
+                        if ui.checkbox(&mut self.settings.verify_copy, "Verify copies in background (slower)").changed() {
+                            changed = true;
                         }
                         ui.separator();
                         ui.label(egui::RichText::new("Group by").size(11.5).color(pal.faint));
@@ -6293,65 +6322,88 @@ impl App {
                 }
             }
             Dialog::ConfirmOverwrite { conflicts, pending } => {
+                // Clean dark dialog, movable by its title bar. No anchor:
+                // anchor() pinned it to centre and it could not be moved.
+                // default_pos only sets the first position; egui remembers
+                // where the user drags it (stable id).
                 let mut open = true;
-                let mut close = false;
-                egui::Window::new("These files already exist")
+                let mut action: Option<u8> = None; // 1 replace 2 skip 3 keep both 0 cancel
+                let screen = ctx.screen_rect();
+                let default_pos = egui::pos2(
+                    (screen.center().x - 230.0).max(screen.left() + 8.0),
+                    (screen.center().y - 150.0).max(screen.top() + 8.0),
+                );
+                let title = if conflicts.len() == 1 { "File already exists" } else { "Files already exist" };
+                egui::Window::new(title)
+                    .id(egui::Id::new("confirm_overwrite_dialog"))
                     .collapsible(false)
                     .resizable(false)
-                    .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                    .movable(true)
+                    .default_pos(default_pos)
                     .open(&mut open)
+                    .frame(
+                        egui::Frame::none()
+                            .fill(pal.panel)
+                            .stroke(egui::Stroke::new(1.0_f32, pal.border))
+                            .rounding(egui::Rounding::same(12.0))
+                            .inner_margin(egui::Margin::same(16.0))
+                            .shadow(egui::epaint::Shadow { offset: egui::vec2(0.0, 8.0), blur: 24.0, spread: 0.0, color: egui::Color32::from_black_alpha(130) }),
+                    )
                     .show(ctx, |ui| {
-                        ui.set_min_width(380.0);
-                        ui.label(format!(
-                            "These already exist in {}:",
-                            pending.dest_dir.display()
-                        ));
-                        ui.add_space(6.0);
-                        for c in conflicts.iter().take(10) {
-                            ui.label(
-                                egui::RichText::new(format!("• {c}"))
-                                    .color(pal.muted)
-                                    .size(12.5),
-                            );
-                        }
-                        if conflicts.len() > 10 {
-                            ui.label(format!("… and {} more", conflicts.len() - 10));
-                        }
-                        ui.add_space(10.0);
+                        ui.set_width(428.0);
+                        ui.label(egui::RichText::new(format!(
+                            "{} item(s) already exist in {}",
+                            conflicts.len(),
+                            truncate_to(&pending.dest_dir.display().to_string(), 52)
+                        )).size(13.5).color(pal.text));
+                        ui.add_space(8.0);
+                        egui::Frame::none()
+                            .fill(pal.surface)
+                            .stroke(egui::Stroke::new(1.0_f32, pal.border))
+                            .rounding(egui::Rounding::same(8.0))
+                            .inner_margin(egui::Margin::symmetric(12.0, 8.0))
+                            .show(ui, |ui| {
+                                ui.set_width(404.0);
+                                for c in conflicts.iter().take(6) {
+                                    ui.label(egui::RichText::new(truncate_to(c, 58)).size(13.0).color(pal.muted));
+                                }
+                                if conflicts.len() > 6 {
+                                    ui.label(egui::RichText::new(format!("… and {} more", conflicts.len() - 6)).size(12.5).color(pal.faint));
+                                }
+                            });
+                        ui.add_space(12.0);
+                        // One row, equal buttons, clear verbs. Keep both is
+                        // the safe default (Enter); Esc cancels.
                         ui.horizontal(|ui| {
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        egui::RichText::new("Overwrite")
-                                            .color(pal.on_accent),
-                                    )
-                                    .fill(pal.accent),
-                                )
-                                .clicked()
-                            {
-                                close = true;
-                                self.clipboard =
-                                    Some((pending.paths.clone(), pending.cut));
-                                self.do_paste(pending.dest_dir.clone(), 1);
-                            }
-                            if ui.button("Keep both").clicked() {
-                                close = true;
-                                self.clipboard = Some((pending.paths.clone(), pending.cut));
-                                self.do_paste(pending.dest_dir.clone(), 3);
-                            }
-                            if ui.button("Skip existing").clicked() {
-                                close = true;
-                                self.clipboard = Some((pending.paths.clone(), pending.cut));
-                                self.do_paste(pending.dest_dir.clone(), 2);
-                            }
-                            if ui.button("Cancel paste").clicked() {
-                                close = true;
-                                self.toast("Paste cancelled", ToastKind::Info);
-                            }
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            let btn = |ui: &mut egui::Ui, label: &str, primary: bool| {
+                                let text = egui::RichText::new(label).size(13.0)
+                                    .color(if primary { pal.on_accent } else { pal.text });
+                                let b = egui::Button::new(text)
+                                    .rounding(egui::Rounding::same(8.0))
+                                    .min_size(egui::vec2(101.0, 36.0));
+                                let b = if primary { b.fill(pal.accent).stroke(egui::Stroke::NONE) }
+                                        else { b.fill(pal.surface2).stroke(egui::Stroke::new(1.0_f32, pal.border)) };
+                                ui.add(b)
+                            };
+                            if btn(ui, "Replace", false).on_hover_text("Overwrite the existing files").clicked() { action = Some(1); }
+                            if btn(ui, "Keep both", true).on_hover_text("Keep existing and paste with a new name (Enter)").clicked() { action = Some(3); }
+                            if btn(ui, "Skip", false).on_hover_text("Skip existing, paste the rest").clicked() { action = Some(2); }
+                            if btn(ui, "Cancel", false).on_hover_text("Cancel paste (Esc)").clicked() { action = Some(0); }
                         });
                     });
-                if open && !close {
-                    self.dialog = Dialog::ConfirmOverwrite { conflicts, pending };
+                if action.is_none() && ctx.input(|i| i.key_pressed(egui::Key::Enter)) { action = Some(3); }
+                if action.is_none() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) { action = Some(0); }
+                match action {
+                    Some(0) => self.toast("Paste cancelled", ToastKind::Info),
+                    Some(mode) => {
+                        self.clipboard = Some((pending.paths.clone(), pending.cut));
+                        self.do_paste(pending.dest_dir.clone(), mode);
+                    }
+                    None if open => {
+                        self.dialog = Dialog::ConfirmOverwrite { conflicts, pending };
+                    }
+                    None => self.toast("Paste cancelled", ToastKind::Info),
                 }
             }
             Dialog::Properties { entry, lines } => {
@@ -7324,5 +7376,7 @@ mod tests {
         // available; just verify defaults are sane.
         let s = Settings::default();
         assert!(s.dark && s.preview && s.folders_first);
+        // 2.4.2: hash-verify must stay OFF by default (blocked popup).
+        assert!(!s.verify_copy);
     }
 }

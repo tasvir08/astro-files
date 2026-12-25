@@ -1,4 +1,4 @@
-# Astro Files 2.4.1
+# Astro Files 2.4.2
 
 An extremely fast, clean alternative file manager for Linux Mint.
 Native Rust desktop app (egui) — not a web page, no Electron, one small binary.
@@ -13,8 +13,8 @@ Small icon toolbar with tooltips — no big labeled buttons, no clutter text.
 
 ## Install on Mint (easiest)
 
-1. Download `astro-files_2.4.1_amd64.deb`
-2. Double-click it and click **Install** (or: `sudo apt install ./astro-files_2.4.1_amd64.deb`)
+1. Download `astro-files_2.4.2_amd64.deb`
+2. Double-click it and click **Install** (or: `sudo apt install ./astro-files_2.4.2_amd64.deb`)
 3. Open **Astro Files** from your application menu.
 
 Alternative (no sudo): unzip `astro-files.zip`, then run `./install.sh`.
@@ -27,6 +27,17 @@ If needed: `sudo apt install libxkbcommon-x11-0 libxcb-xkb1 libgl1 libx11-6`
 The binary was built on Ubuntu 24.04, so it runs on current/newest Mint
 releases (glibc 2.39+). On much older Mint versions, build from source:
 install Rust from https://rustup.rs, then `cargo build --release`.
+
+## What's new in 2.4.2
+
+- **File-already-exists dialog redesigned**: clean dark dialog, draggable
+  by its title bar, clear Replace / Keep both / Skip / Cancel buttons
+  (Enter = Keep both, Esc = Cancel).
+- **Tab bar fixed**: tabs, close × and + button share one centred row,
+  nothing clipped; active tab has a subtle accent underline.
+- **Copy finishes fast**: hash-verify no longer blocks the progress box
+  (it re-read every byte at 100%). Size-check during copy stays; optional
+  background verify in Settings → "Verify copies in background".
 
 ## What's new in 2.4.1
 
@@ -46,7 +57,7 @@ install Rust from https://rustup.rs, then `cargo build --release`.
   via rsvg-convert / ffmpeg when installed, graceful fallback otherwise.
 - **7z / RAR / ISO archives** browse + extract via 7z/bsdtar when
   installed (`sudo apt install p7zip-full librsvg2-bin ffmpeg`).
-- **Copy verify**: pasted copies are hash-verified; mismatches reported.
+- **Copy verify**: optional background hash-verify (Settings, off by default since 2.4.2); mismatches reported.
   Resume planning module included (complete vs needs-copy detection).
 - **Columns (Miller) view** toggle in settings; **GVfs/network mounts**
   (SMB/SFTP/phone) merged into the sidebar.
