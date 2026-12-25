@@ -143,6 +143,91 @@ pub fn batch_convert(
     results
 }
 
+/// EXIF orientation (1-8) from a JPEG's APP1 segment, if present.
+/// Phone photos are usually stored sideways with orientation 6/8; anything
+/// that displays or re-encodes them must apply this or they come out rotated.
+pub fn exif_orientation(path: &Path) -> Option<u8> {
+    let mut f = File::open(path).ok()?;
+    let mut head = vec![0u8; 256 * 1024];
+    let n = f.read(&mut head).ok()?;
+    head.truncate(n);
+    parse_exif_orientation(&head)
+}
+
+fn parse_exif_orientation(jpeg: &[u8]) -> Option<u8> {
+    if jpeg.len() < 4 || jpeg[0] != 0xFF || jpeg[1] != 0xD8 {
+        return None; // not a JPEG
+    }
+    let mut i = 2usize;
+    while i + 4 <= jpeg.len() {
+        if jpeg[i] != 0xFF {
+            return None;
+        }
+        let marker = jpeg[i + 1];
+        if marker == 0xDA || marker == 0xD9 {
+            return None; // start of scan / end: no EXIF found
+        }
+        let seg_len = u16::from_be_bytes([jpeg[i + 2], jpeg[i + 3]]) as usize;
+        if seg_len < 2 || i + 2 + seg_len > jpeg.len() {
+            return None;
+        }
+        let seg = &jpeg[i + 4..i + 2 + seg_len];
+        if marker == 0xE1 && seg.starts_with(b"Exif\0\0") {
+            return parse_tiff_orientation(&seg[6..]);
+        }
+        i += 2 + seg_len;
+    }
+    None
+}
+
+fn parse_tiff_orientation(tiff: &[u8]) -> Option<u8> {
+    if tiff.len() < 8 {
+        return None;
+    }
+    let le = match &tiff[0..2] {
+        b"II" => true,
+        b"MM" => false,
+        _ => return None,
+    };
+    let u16_at = |o: usize| -> Option<u16> {
+        let b = tiff.get(o..o + 2)?;
+        Some(if le { u16::from_le_bytes([b[0], b[1]]) } else { u16::from_be_bytes([b[0], b[1]]) })
+    };
+    let u32_at = |o: usize| -> Option<u32> {
+        let b = tiff.get(o..o + 4)?;
+        Some(if le { u32::from_le_bytes([b[0], b[1], b[2], b[3]]) } else { u32::from_be_bytes([b[0], b[1], b[2], b[3]]) })
+    };
+    if u16_at(2)? != 42 {
+        return None;
+    }
+    let ifd = u32_at(4)? as usize;
+    let count = u16_at(ifd)? as usize;
+    for k in 0..count.min(256) {
+        let e = ifd + 2 + k * 12;
+        if u16_at(e)? == 0x0112 {
+            // Orientation: SHORT, count 1, value in the first two bytes.
+            let v = u16_at(e + 8)?;
+            return if (1..=8).contains(&v) { Some(v as u8) } else { None };
+        }
+    }
+    None
+}
+
+/// Decode an image and apply its EXIF orientation, so phone photos come out
+/// the right way up. Main's thumbnail/preview loader can use this too.
+pub fn load_image_oriented(path: &Path) -> Result<DynamicImage, String> {
+    let mut img = image::ImageReader::open(path)
+        .map_err(|e| e.to_string())?
+        .with_guessed_format()
+        .map_err(|e| e.to_string())?
+        .decode()
+        .map_err(|e| e.to_string())?;
+    if let Some(o) = exif_orientation(path).and_then(image::metadata::Orientation::from_exif) {
+        img.apply_orientation(o);
+    }
+    Ok(img)
+}
+
 fn convert_one(path: &Path, opts: &BatchOpts) -> Result<PathBuf, String> {
     let ctx = |e: String| format!("{}: {e}", path.display());
 
@@ -151,13 +236,9 @@ fn convert_one(path: &Path, opts: &BatchOpts) -> Result<PathBuf, String> {
     }
 
     // Guess the real format from the file contents, not the extension,
-    // so misnamed files still decode.
-    let img = image::ImageReader::open(path)
-        .map_err(|e| ctx(e.to_string()))?
-        .with_guessed_format()
-        .map_err(|e| ctx(e.to_string()))?
-        .decode()
-        .map_err(|e| ctx(e.to_string()))?;
+    // so misnamed files still decode. EXIF orientation is applied so
+    // phone photos are not re-encoded sideways.
+    let img = load_image_oriented(path).map_err(ctx)?;
 
     let img = match opts.max_dim {
         Some(max) if img.width() > max || img.height() > max => {
@@ -442,9 +523,22 @@ fn run_tool(cmd: &mut Command) -> Result<(), String> {
     // against a full pipe while we poll for exit.
     let stderr_thread = child.stderr.take().map(|mut pipe| {
         std::thread::spawn(move || {
-            let mut buf = String::new();
-            let _ = pipe.read_to_string(&mut buf);
-            buf
+            // Drain fully (so the tool cannot block on a full pipe) but
+            // only keep the last 8 KiB — a spewing tool must not eat RAM.
+            let mut keep: Vec<u8> = Vec::new();
+            let mut chunk = [0u8; 8192];
+            loop {
+                match pipe.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        keep.extend_from_slice(&chunk[..n]);
+                        if keep.len() > 8192 {
+                            keep.drain(..keep.len() - 8192);
+                        }
+                    }
+                }
+            }
+            String::from_utf8_lossy(&keep).into_owned()
         })
     });
 
@@ -824,4 +918,39 @@ mod tests {
         // ...and a generous TTL would still accept it.
         assert_eq!(dir_size_cached(&dir, &mut cache, Duration::from_secs(7200)), Some(1234));
     }
+
+    #[test]
+    fn exif_orientation_applied_in_batch_convert() {
+        let td = TempDir::new("exif");
+        // 4x2 JPEG, then splice in an EXIF APP1 segment with orientation 6
+        // (rotate 90 CW): a correct convert produces a 2x4 image.
+        let img = image::RgbImage::from_fn(4, 2, |_, _| image::Rgb([200, 30, 30]));
+        let src = td.path().join("photo.jpg");
+        img.save_with_format(&src, image::ImageFormat::Jpeg).unwrap();
+        let jpeg = fs::read(&src).unwrap();
+        let mut tiff: Vec<u8> = Vec::new();
+        tiff.extend_from_slice(b"II*\0\x08\0\0\0"); // little-endian, IFD0 at 8
+        tiff.extend_from_slice(&1u16.to_le_bytes()); // one entry
+        tiff.extend_from_slice(&0x0112u16.to_le_bytes()); // Orientation tag
+        tiff.extend_from_slice(&3u16.to_le_bytes()); // SHORT
+        tiff.extend_from_slice(&1u32.to_le_bytes()); // count
+        tiff.extend_from_slice(&6u16.to_le_bytes()); // value = 6
+        tiff.extend_from_slice(&0u16.to_le_bytes()); // padding
+        tiff.extend_from_slice(&0u32.to_le_bytes()); // next IFD
+        let mut app1: Vec<u8> = Vec::new();
+        app1.extend_from_slice(&[0xFF, 0xE1]);
+        app1.extend_from_slice(&((2 + 6 + tiff.len()) as u16).to_be_bytes());
+        app1.extend_from_slice(b"Exif\0\0");
+        app1.extend_from_slice(&tiff);
+        let mut spliced = jpeg[..2].to_vec();
+        spliced.extend_from_slice(&app1);
+        spliced.extend_from_slice(&jpeg[2..]);
+        fs::write(&src, &spliced).unwrap();
+
+        let opts = BatchOpts { max_dim: None, format: Some(ImgFormat::Png), quality: 85 };
+        let results = batch_convert(&[src], &opts, &|_, _| {});
+        let out = results.into_iter().next().unwrap().unwrap();
+        assert_eq!(image::image_dimensions(&out).unwrap(), (2, 4), "EXIF orientation 6 must rotate the output");
+    }
+
 }

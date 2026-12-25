@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -47,33 +47,101 @@ enum TaskKind { File { size: u64, mode: u32, mtime: i64 }, Symlink { target: Pat
 #[derive(Clone, Debug)]
 struct Task { src: PathBuf, dst: PathBuf, kind: TaskKind }
 
-pub struct Plan { tasks: Vec<Task>, pub total_bytes: u64, pub total_files: u64 }
+pub struct Plan { tasks: Vec<Task>, pub total_bytes: u64, pub total_files: u64, errors: Vec<String> }
 
-fn scan_one(src: &Path, dst: PathBuf, tasks: &mut Vec<Task>, total: &mut u64) -> Result<(), String> {
-    let meta = fs::symlink_metadata(src).map_err(|e| format!("{}: {e}", src.display()))?;
+fn scan_one(src: &Path, dst: PathBuf, tasks: &mut Vec<Task>, total: &mut u64, errors: &mut Vec<String>) {
+    let meta = match fs::symlink_metadata(src) {
+        Ok(m) => m,
+        Err(e) => { errors.push(format!("{}: {e}", src.display())); return; }
+    };
     let ft = meta.file_type();
     if ft.is_symlink() {
-        let target = fs::read_link(src).map_err(|e| e.to_string())?;
-        tasks.push(Task { src: src.to_path_buf(), dst, kind: TaskKind::Symlink { target } });
+        match fs::read_link(src) {
+            Ok(target) => tasks.push(Task { src: src.to_path_buf(), dst, kind: TaskKind::Symlink { target } }),
+            Err(e) => errors.push(format!("{}: {e}", src.display())),
+        }
     } else if ft.is_dir() {
         tasks.push(Task { src: src.to_path_buf(), dst: dst.clone(), kind: TaskKind::Dir { mode: meta.permissions().mode(), mtime: meta.mtime() } });
-        let mut children: Vec<_> = fs::read_dir(src).map_err(|e| e.to_string())?.flatten().collect();
-        children.sort_by_key(|c| c.file_name());
-        for c in children { scan_one(&c.path(), dst.join(c.file_name()), tasks, total)?; }
+        match fs::read_dir(src) {
+            Ok(rd) => {
+                let mut children: Vec<_> = rd.flatten().collect();
+                children.sort_by_key(|c| c.file_name());
+                for c in children { scan_one(&c.path(), dst.join(c.file_name()), tasks, total, errors); }
+            }
+            // One unreadable subfolder must not abort the whole copy.
+            Err(e) => errors.push(format!("{}: could not read folder ({e})", src.display())),
+        }
     } else if ft.is_file() {
         *total += meta.len();
         tasks.push(Task { src: src.to_path_buf(), dst, kind: TaskKind::File { size: meta.len(), mode: meta.permissions().mode(), mtime: meta.mtime() } });
     } else {
         tasks.push(Task { src: src.to_path_buf(), dst, kind: TaskKind::Other });
     }
+}
+
+/// Lexically absolute form of `path` (no filesystem access): relative paths
+/// are joined onto the current directory, `.`/`..` are folded.
+fn lexical_absolute(path: &Path) -> PathBuf {
+    let joined = if path.is_absolute() { path.to_path_buf() }
+        else { std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")).join(path) };
+    let mut out = PathBuf::new();
+    for c in joined.components() {
+        use std::path::Component::*;
+        match c {
+            RootDir => out.push("/"),
+            CurDir => {}
+            ParentDir => { out.pop(); }
+            Normal(n) => out.push(n),
+            Prefix(_) => {}
+        }
+    }
+    out
+}
+
+/// Best-effort real location of a path that may not exist yet: canonicalise
+/// the longest existing ancestor (resolving symlinks) and append the rest.
+/// This catches "paste into a symlinked folder that points back inside the
+/// source", which a purely lexical check misses.
+pub(crate) fn resolved(path: &Path) -> PathBuf {
+    let abs = lexical_absolute(path);
+    let mut anc: &Path = &abs;
+    loop {
+        if let Ok(real) = fs::canonicalize(anc) {
+            let rest = abs.strip_prefix(anc).unwrap_or(Path::new(""));
+            return real.join(rest);
+        }
+        match anc.parent() { Some(p) => anc = p, None => return abs }
+    }
+}
+
+/// Reject plans that would copy/move an item onto itself, into its own
+/// subtree (which for a move then deletes the destination with the source),
+/// or send two sources to the same destination (parallel writers would race
+/// on one `.astro-partial` file).
+fn validate_pairs(pairs: &[(PathBuf, PathBuf)]) -> Result<(), String> {
+    let mut seen_dst: HashSet<PathBuf> = HashSet::new();
+    for (src, dst) in pairs {
+        let (s, d) = (resolved(src), resolved(dst));
+        if s == d {
+            return Err(format!("{}: source and destination are the same", src.display()));
+        }
+        let src_is_dir = fs::metadata(src).map(|m| m.is_dir()).unwrap_or(false);
+        if src_is_dir && d.starts_with(&s) {
+            return Err(format!("{}: cannot copy or move a folder into itself", src.display()));
+        }
+        if !seen_dst.insert(d) {
+            return Err(format!("{}: two items would be copied to the same destination", dst.display()));
+        }
+    }
     Ok(())
 }
 
 pub fn plan_copy(pairs: &[(PathBuf, PathBuf)]) -> Result<Plan, String> {
-    let mut tasks = Vec::new(); let mut total = 0u64;
-    for (s, d) in pairs { scan_one(s, d.clone(), &mut tasks, &mut total)?; }
+    validate_pairs(pairs)?;
+    let mut tasks = Vec::new(); let mut total = 0u64; let mut errors = Vec::new();
+    for (s, d) in pairs { scan_one(s, d.clone(), &mut tasks, &mut total, &mut errors); }
     let files = tasks.iter().filter(|t| matches!(t.kind, TaskKind::File{..}|TaskKind::Symlink{..})).count() as u64;
-    Ok(Plan { tasks, total_bytes: total, total_files: files })
+    Ok(Plan { tasks, total_bytes: total, total_files: files, errors })
 }
 
 static CLONE_FAILED: Mutex<Option<HashSet<(u64,u64)>>> = Mutex::new(None);
@@ -108,7 +176,10 @@ fn copy_one_file(src: &Path, dst: &Path, size: u64, mode: u32, mtime: i64, done:
     let _ = fs::remove_file(&partial);
     let result = (|| -> Result<(), String> {
         let mut input = fs::File::open(src).map_err(|e| e.to_string())?;
-        let mut output = fs::File::create(&partial).map_err(|e| e.to_string())?;
+        // create_new: if something reappeared at the partial path (e.g. a
+        // planted symlink), fail instead of writing through it.
+        let mut output = fs::OpenOptions::new().write(true).create_new(true).open(&partial)
+            .map_err(|e| format!("could not create temporary file {}: {e}", partial.display()))?;
         let sdev = input.metadata().map(|m| m.dev()).unwrap_or(0);
         let ddev = output.metadata().map(|m| m.dev()).unwrap_or(1);
         let cloned = size > 0 && try_ficlone(&input, &output, sdev, ddev);
@@ -151,7 +222,7 @@ fn copy_one_file(src: &Path, dst: &Path, size: u64, mode: u32, mtime: i64, done:
                 }
             }
         }
-        if mode & 0o777 != 0o644 { output.set_permissions(fs::Permissions::from_mode(mode & 0o7777)).ok(); }
+        if mode & 0o777 != 0o644 { output.set_permissions(fs::Permissions::from_mode(mode & 0o777)).ok(); }
         drop(output);
         // Size verify (default).
         let got = fs::metadata(&partial).map(|m| m.len()).unwrap_or(u64::MAX);
@@ -168,7 +239,7 @@ fn copy_one_file(src: &Path, dst: &Path, size: u64, mode: u32, mtime: i64, done:
 /// a coordinator thread. Returns per-item errors.
 pub fn execute_plan(plan: Plan, ctl: &OpControl, on_progress: &(dyn Fn(ProgressSnap) + Sync)) -> Vec<String> {
     // Create dirs first (cheap, ordered), collect file/symlink tasks.
-    let mut errors: Vec<String> = Vec::new();
+    let mut errors: Vec<String> = plan.errors.clone();
     let mut work: Vec<Task> = Vec::new();
     let mut dir_meta: Vec<(PathBuf, u32, i64)> = Vec::new();
     for t in plan.tasks {
@@ -202,9 +273,16 @@ pub fn execute_plan(plan: Plan, ctl: &OpControl, on_progress: &(dyn Fn(ProgressS
             let done_bytes = done_bytes.clone(); let done_files = done_files.clone();
             let current = current.clone(); let stop = stop.clone();
             scope.spawn(move || {
-                let t0 = Instant::now(); let mut last = 0u64; let mut last_t = Instant::now(); let mut ema = 0f64;
+                let mut last = 0u64; let mut last_t = Instant::now(); let mut ema = 0f64;
+                let mut last_emit = Instant::now();
                 loop {
-                    std::thread::sleep(Duration::from_millis(100));
+                    // Short sleeps so a tiny copy is not held up by the
+                    // 100 ms reporting interval; emit at ~100 ms cadence
+                    // plus one final snapshot when stopped.
+                    std::thread::sleep(Duration::from_millis(4));
+                    let stopped = stop.load(Ordering::Relaxed);
+                    if !stopped && last_emit.elapsed() < Duration::from_millis(100) { continue; }
+                    last_emit = Instant::now();
                     let d = done_bytes.load(Ordering::Relaxed);
                     let dt = last_t.elapsed().as_secs_f64(); last_t = Instant::now();
                     if dt > 0.0 {
@@ -214,9 +292,8 @@ pub fn execute_plan(plan: Plan, ctl: &OpControl, on_progress: &(dyn Fn(ProgressS
                     last = d;
                     let eta = if ema > 1.0 && total_bytes > d { Some((total_bytes - d) as f64 / ema) }
                         else if d >= total_bytes { Some(0.0) } else { None };
-                    let _ = t0;
                     on_progress(ProgressSnap { done_bytes: d, total_bytes, done_files: done_files.load(Ordering::Relaxed), total_files, speed_bps: ema, eta_secs: eta, current: current.lock().map(|g| g.clone()).unwrap_or_default() });
-                    if stop.load(Ordering::Relaxed) { break; }
+                    if stopped { break; }
                 }
             })
         };
@@ -249,7 +326,7 @@ pub fn execute_plan(plan: Plan, ctl: &OpControl, on_progress: &(dyn Fn(ProgressS
         let _ = coord;
         // Poll completion in this thread.
         while done_files.load(Ordering::Relaxed) < total_files && !ctl.cancelled.load(Ordering::Relaxed) {
-            std::thread::sleep(Duration::from_millis(20));
+            std::thread::sleep(Duration::from_millis(4));
         }
         stop.store(true, Ordering::Relaxed);
 
@@ -257,7 +334,7 @@ pub fn execute_plan(plan: Plan, ctl: &OpControl, on_progress: &(dyn Fn(ProgressS
     errors.extend(err_mu.into_inner().unwrap_or_default());
     // Directory metadata last (children may have touched mtimes).
     for (p, mode, mtime) in dir_meta.iter().rev() {
-        let _ = fs::set_permissions(p, fs::Permissions::from_mode(mode & 0o7777));
+        let _ = fs::set_permissions(p, fs::Permissions::from_mode(mode & 0o777));
         set_mtime(p, *mtime);
     }
     if ctl.cancelled.load(Ordering::Relaxed) { errors.push("cancelled".into()); }
@@ -270,14 +347,19 @@ pub fn copy_pairs(pairs: &[(PathBuf, PathBuf)], ctl: &OpControl, on_progress: &(
 
 /// Cut/move: rename same-filesystem, else copy+verify+delete per top item.
 pub fn move_pairs(pairs: &[(PathBuf, PathBuf)], ctl: &OpControl, on_progress: &(dyn Fn(ProgressSnap) + Sync)) -> Vec<String> {
+    if let Err(e) = validate_pairs(pairs) { return vec![e]; }
     let mut errors = Vec::new();
     let mut cross: Vec<(PathBuf, PathBuf)> = Vec::new();
     for (s, d) in pairs {
         if let Some(p) = d.parent() { let _ = fs::create_dir_all(p); }
         match fs::rename(s, d) {
             Ok(()) => {}
+            // Only a cross-filesystem move falls back to copy+delete. Any
+            // other rename failure (destination folder not empty, permission,
+            // ...) is reported as-is: silently merging into the destination
+            // and then deleting the source would destroy data.
             Err(e) if e.raw_os_error() == Some(libc::EXDEV) => cross.push((s.clone(), d.clone())),
-            Err(_) => cross.push((s.clone(), d.clone())),
+            Err(e) => errors.push(format!("{}: could not move ({e})", s.display())),
         }
     }
     if !cross.is_empty() {
@@ -372,4 +454,70 @@ mod tests {
         assert!(errs.iter().any(|e| e.contains("cancelled")));
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn copy_into_itself_same_file_and_duplicate_dst_rejected() {
+        let base = tmp("guard"); let src = base.join("src"); fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("a.txt"), b"data").unwrap();
+        let ctl = OpControl::new();
+        let errs = copy_pairs(&[(src.clone(), src.join("sub"))], &ctl, &|_| {});
+        assert!(!errs.is_empty(), "copy folder into itself must fail");
+        assert!(!src.join("sub").exists());
+        let f = src.join("a.txt");
+        let errs = copy_pairs(&[(f.clone(), f.clone())], &ctl, &|_| {});
+        assert!(!errs.is_empty(), "copy file onto itself must fail");
+        assert_eq!(fs::read(&f).unwrap(), b"data");
+        let g = base.join("g.txt"); fs::write(&g, b"other").unwrap();
+        let dst = base.join("dst.txt");
+        let errs = copy_pairs(&[(f, dst.clone()), (g, dst.clone())], &ctl, &|_| {});
+        assert!(!errs.is_empty(), "duplicate destination must fail");
+        assert!(!dst.exists(), "nothing copied when plan is rejected");
+        // move into itself must not delete the source tree
+        let errs = move_pairs(&[(src.clone(), src.join("inner"))], &ctl, &|_| {});
+        assert!(!errs.is_empty());
+        assert_eq!(fs::read(src.join("a.txt")).unwrap(), b"data");
+        let _ = fs::remove_dir_all(&base);
+    }
+    #[test]
+    fn move_dir_onto_existing_nonempty_dir_does_not_merge() {
+        let base = tmp("mvmerge");
+        let src = base.join("src"); let dst = base.join("dst");
+        fs::create_dir_all(&src).unwrap(); fs::create_dir_all(&dst).unwrap();
+        fs::write(src.join("a.txt"), b"new").unwrap();
+        fs::write(dst.join("a.txt"), b"old").unwrap();
+        let ctl = OpControl::new();
+        let errs = move_pairs(&[(src.clone(), dst.clone())], &ctl, &|_| {});
+        assert!(!errs.is_empty(), "rename failure must be reported, not merged");
+        assert_eq!(fs::read(src.join("a.txt")).unwrap(), b"new");
+        assert_eq!(fs::read(dst.join("a.txt")).unwrap(), b"old");
+        let _ = fs::remove_dir_all(&base);
+    }
+    #[test]
+    fn small_copy_not_delayed_and_final_progress_sent() {
+        let base = tmp("fast"); let src = base.join("src"); fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("a.txt"), b"x").unwrap();
+        let ctl = OpControl::new();
+        let snaps = std::sync::Mutex::new(Vec::new());
+        let t0 = Instant::now();
+        let errs = copy_pairs(&[(src, base.join("dst"))], &ctl, &|s| snaps.lock().unwrap().push(s));
+        let elapsed = t0.elapsed();
+        assert!(errs.is_empty(), "{errs:?}");
+        assert!(elapsed < Duration::from_millis(90), "small copy took {elapsed:?} (progress coordinator floor?)");
+        let snaps = snaps.lock().unwrap();
+        assert_eq!(snaps.last().map(|s| s.done_files), Some(1), "final progress snapshot");
+        let _ = fs::remove_dir_all(&base);
+    }
+    #[test]
+    fn setuid_bit_not_copied() {
+        let base = tmp("suid"); let src = base.join("s.sh"); fs::write(&src, b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(&src, fs::Permissions::from_mode(0o4755)).unwrap();
+        let dst = base.join("d.sh"); let ctl = OpControl::new();
+        let errs = copy_pairs(&[(src, dst.clone())], &ctl, &|_| {});
+        assert!(errs.is_empty(), "{errs:?}");
+        let mode = fs::metadata(&dst).unwrap().permissions().mode();
+        assert_eq!(mode & 0o7000, 0, "setuid/setgid/sticky must not be copied, mode={mode:o}");
+        assert_eq!(mode & 0o777, 0o755);
+        let _ = fs::remove_dir_all(&base);
+    }
+
 }

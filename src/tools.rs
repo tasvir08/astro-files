@@ -131,12 +131,20 @@ pub fn wasted_bytes(groups: &[DupGroup]) -> u64 {
 pub fn find_duplicates(root: &Path, progress: &dyn Fn(usize)) -> Vec<DupGroup> {
     // Walk: collect (size, path) for every non-empty regular file.
     let mut by_size: HashMap<u64, Vec<PathBuf>> = HashMap::new();
+    // Root itself may be a single file.
+    if let Ok(md) = fs::symlink_metadata(root) {
+        if md.is_file() && md.len() > 0 {
+            by_size.entry(md.len()).or_default().push(root.to_path_buf());
+        }
+    }
     let mut stack: Vec<PathBuf> = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
-        // Root itself may be a single file; handle it like a 1-entry dir.
+        // Unreadable directory: skip it. (Treating the error as "dir is a
+        // file" re-queued it as a directory forever — an infinite loop on
+        // any permission-denied folder.)
         let entries: Vec<PathBuf> = match fs::read_dir(&dir) {
             Ok(rd) => rd.filter_map(|e| e.ok().map(|e| e.path())).collect(),
-            Err(_) => vec![dir],
+            Err(_) => continue,
         };
         for path in entries {
             let md = match fs::symlink_metadata(&path) {
@@ -257,7 +265,19 @@ pub fn split_file(src: &Path, part_size: u64) -> Result<Vec<PathBuf>, String> {
                 }
             }
             let path = part_path(&dir, &name, parts.len() as u64 + 1);
-            let out = fs::File::create(&path)
+            // Replace whatever sits at the part name instead of following
+            // it: a symlinked part001 must not redirect the write elsewhere.
+            match fs::symlink_metadata(&path) {
+                Ok(md) if md.is_dir() && !md.file_type().is_symlink() => {
+                    return Err(format!("{}: a folder with this part name exists", path.display()));
+                }
+                Ok(_) => { let _ = fs::remove_file(&path); }
+                Err(_) => {}
+            }
+            // Record the part before writing so a mid-part failure still
+            // cleans it up.
+            parts.push(path.clone());
+            let out = fs::OpenOptions::new().write(true).create_new(true).open(&path)
                 .map_err(|e| format!("{}: {e}", path.display()))?;
             let mut writer = BufWriter::with_capacity(BUF_SIZE, out);
             let mut written: u64 = 0;
@@ -280,7 +300,6 @@ pub fn split_file(src: &Path, part_size: u64) -> Result<Vec<PathBuf>, String> {
             writer
                 .flush()
                 .map_err(|e| format!("{}: {e}", path.display()))?;
-            parts.push(path);
             if written < part_size {
                 break; // EOF reached inside this part
             }
@@ -301,6 +320,10 @@ pub fn split_file(src: &Path, part_size: u64) -> Result<Vec<PathBuf>, String> {
         hex(&hasher.finalize()),
         parts.len()
     );
+    // Same symlink guard for the manifest name.
+    if fs::symlink_metadata(&manifest).map(|m| m.file_type().is_symlink()).unwrap_or(false) {
+        let _ = fs::remove_file(&manifest);
+    }
     if let Err(e) = fs::write(&manifest, text) {
         for p in &parts {
             let _ = fs::remove_file(p);
@@ -405,8 +428,15 @@ pub fn join_parts(first_part: &Path) -> Result<PathBuf, String> {
             part_path(&dir, name, 1).display()
         ));
     }
+    // A corrupt/hostile manifest must not drive a giant allocation or an
+    // endless probe loop. A million parts is already far beyond real use.
+    if count > 1_000_000 {
+        return Err(format!(
+            "manifest claims {count} parts, which is not believable — refusing to join"
+        ));
+    }
     // Check every part up front so a missing one fails before we write.
-    let mut part_paths: Vec<PathBuf> = Vec::with_capacity(count as usize);
+    let mut part_paths: Vec<PathBuf> = Vec::with_capacity((count as usize).min(1024));
     for i in 1..=count {
         let p = part_path(&dir, name, i);
         match fs::metadata(&p) {
@@ -615,9 +645,19 @@ fn overwrite_file(p: &Path) -> Result<(), String> {
 /// sensitive data use full-disk encryption and destroy the key, or
 /// physically destroy the drive.
 ///
+/// Hard-linked files are unlinked without overwriting (overwriting would
+/// destroy the data under the other names); their content survives until
+/// the last link goes. The filesystem root and `.`/`..` are refused.
+///
 /// If deleting a directory tree partially fails, siblings are still
 /// processed and the first error is returned.
 pub fn secure_delete(p: &Path) -> Result<(), String> {
+    // Never recursively shred the filesystem root or the current/parent
+    // directory, whatever the caller passed.
+    let s = p.as_os_str();
+    if s.is_empty() || p == Path::new("/") || p == Path::new(".") || p == Path::new("..") {
+        return Err(format!("{}: refusing to securely delete this path", p.display()));
+    }
     let md = fs::symlink_metadata(p).map_err(|e| format!("{}: {e}", p.display()))?;
     let ft = md.file_type();
     let mut rng = XorShift::seeded(md.len());
@@ -663,6 +703,14 @@ pub fn secure_delete(p: &Path) -> Result<(), String> {
             Err(e) => Err(first_err.unwrap_or_else(|| format!("{}: {e}", p.display()))),
         }
     } else if ft.is_file() {
+        // Hard-linked file: overwriting would destroy the data under every
+        // other name too. Unlink this name only and say so in the docs —
+        // the content survives until the last link is deleted.
+        if md.nlink() > 1 {
+            fs::remove_file(p).map_err(|e| format!("{}: {e}", p.display()))?;
+            fsync_parent(p);
+            return Ok(());
+        }
         overwrite_file(p)?;
         let renamed = random_sibling(p, &mut rng);
         let target = if fs::rename(p, &renamed).is_ok() {
@@ -735,11 +783,26 @@ fn save_list(path: &Path, items: &[PathBuf]) -> io::Result<()> {
     }
     let mut text = String::new();
     for item in items {
-        text.push_str(&item.to_string_lossy());
+        let line = item.to_string_lossy();
+        // One path per line: a path containing a newline would corrupt the
+        // list (and inject fake entries), so it is simply not stored.
+        if line.contains('\n') || line.contains('\r') {
+            continue;
+        }
+        text.push_str(&line);
         text.push('\n');
     }
-    let tmp = path.with_extension(format!("txt.tmp-{}", std::process::id()));
-    fs::write(&tmp, text)?;
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let tmp = path.with_extension(format!(
+        "txt.tmp-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let _ = fs::remove_file(&tmp);
+    {
+        let mut f = fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        f.write_all(text.as_bytes())?;
+    }
     match fs::rename(&tmp, path) {
         Ok(()) => Ok(()),
         Err(e) => {
@@ -1125,6 +1188,13 @@ mod tests {
     // -- recent / favorites -------------------------------------------------
 
     #[test]
+    fn secure_delete_refuses_root_and_dot() {
+        assert!(secure_delete(Path::new("/")).is_err());
+        assert!(secure_delete(Path::new(".")).is_err());
+        assert!(secure_delete(Path::new("..")).is_err());
+        assert!(secure_delete(Path::new("")).is_err());
+    }
+    #[test]
     fn recent_roundtrip_dedupe_and_cap() {
         let td = TempDir::new("recent");
         let cfg = td.join("cfg");
@@ -1172,4 +1242,54 @@ mod tests {
         save_favorites_to(&cfg, &[]);
         assert!(load_favorites_from(&cfg).is_empty());
     }
+
+    #[test]
+    fn duplicates_unreadable_subdir_terminates() {
+        let td = TempDir::new("dup-unreadable");
+        td.write("a.bin", b"same-content");
+        let sub = td.join("locked");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(sub.join("b.bin"), b"same-content").unwrap();
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o000)).unwrap();
+        let groups = find_duplicates(&td.0, &|_| {});
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(groups.len() <= 1);
+    }
+    #[test]
+    fn join_huge_manifest_parts_errors_not_panics() {
+        let td = TempDir::new("join-huge");
+        td.write("x.bin.part001", b"abc");
+        td.write("x.bin.parts.txt", b"name=x.bin\nsize=3\nparts=999999999999\n");
+        assert!(join_parts(&td.join("x.bin.part001")).is_err());
+    }
+    #[test]
+    fn split_does_not_follow_symlinked_part() {
+        let td = TempDir::new("split-symlink");
+        let src = td.write("data.bin", b"0123456789");
+        let victim = td.write("victim.txt", b"precious");
+        std::os::unix::fs::symlink(&victim, td.join("data.bin.part001")).unwrap();
+        let parts = split_file(&src, 4).unwrap();
+        assert_eq!(fs::read(&victim).unwrap(), b"precious", "split must not write through a symlinked part name");
+        assert_eq!(fs::read(&parts[0]).unwrap(), b"0123");
+        assert!(!fs::symlink_metadata(&parts[0]).unwrap().file_type().is_symlink());
+    }
+    #[test]
+    fn secure_delete_hardlink_keeps_other_name() {
+        let td = TempDir::new("secdel-hardlink");
+        let a = td.write("a.txt", b"shared data");
+        let b = td.join("b.txt");
+        fs::hard_link(&a, &b).unwrap();
+        secure_delete(&a).unwrap();
+        assert!(!a.exists());
+        assert_eq!(fs::read(&b).unwrap(), b"shared data", "overwriting a hard-linked file destroys the other name's data");
+    }
+    #[test]
+    fn recent_newline_path_not_corrupted() {
+        let td = TempDir::new("recent-newline");
+        push_recent_to(&td.0, Path::new("/tmp/evil\n/tmp/injected"));
+        let list = load_recent_from(&td.0);
+        assert!(!list.iter().any(|p| p == Path::new("/tmp/injected")), "newline in path must not inject entries: {list:?}");
+        assert!(!list.iter().any(|p| p == Path::new("/tmp/evil")), "{list:?}");
+    }
+
 }

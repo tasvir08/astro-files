@@ -425,6 +425,10 @@ pub fn is_partial_path(path: &Path) -> bool {
 /// interrupted copy anywhere in a destination tree, including orphans
 /// whose source pair is no longer known.
 pub fn find_partials(root: &Path) -> Vec<PathBuf> {
+    // The root itself may be the partial file being asked about.
+    if is_partial_path(root) && root.symlink_metadata().map(|m| !m.is_dir()).unwrap_or(false) {
+        return vec![root.to_path_buf()];
+    }
     let mut out = Vec::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -538,12 +542,24 @@ fn classify_leaf(leaf: &Leaf, opts: &ResumeOptions) -> (LeafPlan, Option<Partial
     };
     let plan = match &leaf.kind {
         LeafKind::File { size } => classify_file(leaf, *size, opts),
-        LeafKind::Symlink { target } => match fs::read_link(&leaf.dst) {
-            Ok(dst_target) if dst_target == *target => LeafPlan::Complete,
-            // Missing, different target, or not a symlink at all: the
-            // engine replaces the destination symlink, so just copy.
-            _ => LeafPlan::NeedsCopy,
-        },
+        LeafKind::Symlink { target } => {
+            // A directory in the way cannot be replaced by a symlink (the
+            // engine would fail on it), so report it instead of planning a
+            // copy that is guaranteed to error.
+            if fs::symlink_metadata(&leaf.dst).map(|m| m.is_dir()).unwrap_or(false) {
+                LeafPlan::Error(format!(
+                    "{}: destination is a folder, source is a link",
+                    leaf.dst.display()
+                ))
+            } else {
+                match fs::read_link(&leaf.dst) {
+                    Ok(dst_target) if dst_target == *target => LeafPlan::Complete,
+                    // Missing, different target, or a plain file: the engine
+                    // replaces it, so just copy.
+                    _ => LeafPlan::NeedsCopy,
+                }
+            }
+        }
         LeafKind::EmptyDir => {
             if fs::metadata(&leaf.dst).map(|m| m.is_dir()).unwrap_or(false) {
                 LeafPlan::Complete
@@ -1261,4 +1277,27 @@ Mount(3): Pixel 8 -> mtp://Pixel_8/
         assert_eq!(cols.last().unwrap().selected.as_deref(), Some("ghost.txt"));
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn find_partials_includes_root_file() {
+        let base = tmp("partial-root");
+        let p = base.join("x.bin.astro-partial");
+        fs::write(&p, b"half").unwrap();
+        assert_eq!(find_partials(&p), vec![p.clone()]);
+        let _ = fs::remove_dir_all(&base);
+    }
+    #[test]
+    fn resume_symlink_onto_nonempty_dir_is_error() {
+        let base = tmp("resume-linkdir");
+        let src = base.join("link");
+        std::os::unix::fs::symlink("target", &src).unwrap();
+        let dst = base.join("dst");
+        fs::create_dir_all(&dst).unwrap();
+        fs::write(dst.join("keep.txt"), b"k").unwrap();
+        let plan = plan_resume(&[(src, dst)]);
+        assert!(!plan.errors.is_empty(), "symlink cannot replace a non-empty folder: {plan:?}");
+        assert!(plan.needs_copy.is_empty(), "{plan:?}");
+        let _ = fs::remove_dir_all(&base);
+    }
+
 }

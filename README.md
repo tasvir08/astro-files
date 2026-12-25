@@ -1,20 +1,20 @@
-# Astro Files 2.4.3
+# Astro Files 2.5.0
 
 An extremely fast, clean alternative file manager for Linux Mint.
 Native Rust desktop app (egui) — not a web page, no Electron, one small binary.
 
 Normal, familiar layout like Mint's Nemo / Windows Explorer — sidebar,
 toolbar, breadcrumbs, search, list/grid, right-click menus, status bar —
-with a subtle deep-space dark theme (dark charcoal/navy-black, mint-green
+with a subtle deep-space dark theme (dark charcoal/navy-black, starlight-blue
 accent, faint stars in the sidebar only) and a clean light theme if you prefer.
 Small icon toolbar with tooltips — no big labeled buttons, no clutter text.
 
-![Astro Files 2.1](screenshot-astro-v2.1.png)
+![Astro Files](screenshot-astro-v2.4.png)
 
 ## Install on Mint (easiest)
 
-1. Download `astro-files_2.4.3_amd64.deb`
-2. Double-click it and click **Install** (or: `sudo apt install ./astro-files_2.4.3_amd64.deb`)
+1. Download `astro-files_2.5.0_amd64.deb`
+2. Double-click it and click **Install** (or: `sudo apt install ./astro-files_2.5.0_amd64.deb`)
 3. Open **Astro Files** from your application menu.
 
 Alternative (no sudo): unzip `astro-files.zip`, then run `./install.sh`.
@@ -27,6 +27,35 @@ If needed: `sudo apt install libxkbcommon-x11-0 libxcb-xkb1 libgl1 libx11-6`
 The binary was built on Ubuntu 24.04, so it runs on current/newest Mint
 releases (glibc 2.39+). On much older Mint versions, build from source:
 install Rust from https://rustup.rs, then `cargo build --release`.
+
+## What's new in 2.5.0
+
+- **Grid view rebuilt**: borderless cells like Explorer/Nemo (fill only on
+  hover, ring when selected), names wrap over two lines instead of
+  truncating, calm painted document icons instead of big emoji blocks.
+- **Sidebar fixed**: a folder appears once (no more Documents three
+  times), sections scroll, disk meter pinned below, Trash row aligned.
+- **Every dialog is movable** and Esc closes it; global shortcuts no
+  longer leak through dialogs.
+- **Right-click empty space** in any folder: New folder / Paste / etc.
+  Clicking empty space clears the selection.
+- **Drag-drop pastes the dropped files** (a stale clipboard can no
+  longer win), conflict check catches broken symlinks.
+- **Quick Look works with the preview pane hidden**; audio metadata
+  loads for MP3/FLAC/OGG/M4A; video/audio/PDF thumbnails in list+grid.
+- **Search**: fixed-width box (toolbar never jumps), honest
+  "First 200 results in Home" status, filter tooltip, content search
+  really cancels on Esc.
+- **Keyboard**: grid arrows move by row/column, first arrow selects
+  first/last item. Light-theme contrast fixed (WCAG-checked values).
+- **Faster**: search index query is allocation-free, list view builds
+  no per-frame rows vector, Quick Look caches archive listings.
+- 117 tests.
+
+## What's new in 2.4.4
+
+- Compact grid truly compact: badge, name and size shrink inside the cell.
+- Toolbar aligned on one centreline, duplicate icons removed.
 
 ## What's new in 2.4.3
 
@@ -157,7 +186,7 @@ install Rust from https://rustup.rs, then `cargo build --release`.
 
 ## What's new in 1.1.1
 
-- **Dark, not purple** — charcoal/navy-black theme with a mint-green accent.
+- **Dark, not purple** — charcoal/navy-black theme with a starlight-blue accent.
 - **Aligned address bar** — breadcrumb text perfectly centered in its box,
   every toolbar control the same height.
 - **Small icons only** — new folder/file, paste, terminal, hidden files,
@@ -219,7 +248,10 @@ install Rust from https://rustup.rs, then `cargo build --release`.
 | Ctrl+L | Edit path |
 | Ctrl+F | Filter · Enter = recursive search |
 | Ctrl+T / Ctrl+W / Ctrl+Tab | New tab / close tab / next tab |
-| Ctrl+P | Toggle preview pane |
+| Ctrl+P | Command palette |
+| Ctrl+Shift+V | Toggle preview pane |
+| Space | Quick Look |
+| F3 | Dual pane |
 | Ctrl+H | Show / hide hidden files |
 | Ctrl+C / X / V | Copy / cut / paste |
 | Ctrl+Z | Undo rename / move / create |
@@ -254,17 +286,18 @@ Benchmark example (20,100 files, shuffled names, warm cache):
 
 ## Limitations (honest list)
 
-- Thumbnails/preview images: PNG, JPEG, GIF, BMP, WebP (no SVG/PDF/video
-  decoding). Text preview shows the first part of text-like files.
-- Folder sizes are calculated on demand, not for every row (keeps
-  browsing instant).
-- Search matches file/folder names only, not file contents. The home
-  index skips caches and a few heavy folders.
-- Archives: ZIP and tar/tar.gz browsing/extract; no 7z/RAR/ISO yet, and
-  archives are not editable in place.
-- Copy/paste interop with Nemo needs `xclip` (X11) or `wl-copy` (Wayland);
-  without them, copy/paste still works inside Astro.
-- Undo covers rename/move/create/bulk-rename/trash, not permanent delete.
+- Some previews use external tools when installed: PDF first page
+  (poppler-utils), SVG (librsvg2-bin), video/audio (ffmpeg),
+  7z/RAR/ISO archives (p7zip-full). Without them those files show a
+  clean badge instead. Recommended: `sudo apt install poppler-utils
+  librsvg2-bin ffmpeg p7zip-full`.
+- Content search reads up to 2 MiB per file and skips binaries.
+  The home index skips caches and a few heavy folders.
+- Archives are browsable/extractable, not editable in place.
+- Copy/paste interop with Nemo is native on X11; on Wayland it uses
+  `wl-copy` when present.
+- Undo covers rename/move/create/bulk-rename/trash, not permanent
+  or secure delete.
 
 ## Build from source
 
@@ -276,5 +309,7 @@ cargo test
 
 Source: `src/main.rs` (UI) + `src/engine.rs` (copy engine) +
 `src/search_index.rs` (fast search) + `src/archive.rs` (archives) +
-`src/extras.rs` (bulk rename, Git, tags, session, Trash, bookmarks).
+`src/extras.rs` (bulk rename, Git, tags, session, Trash, bookmarks) +
+`src/tools.rs`, `src/media.rs`, `src/media2.rs`, `src/content_search.rs`,
+`src/verify.rs`, `src/clipboard_x11.rs`.
 Icon in `assets/`. Every file needed to build and run is in this repo.

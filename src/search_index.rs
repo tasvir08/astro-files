@@ -9,6 +9,7 @@ use std::time::{Duration, Instant, SystemTime};
 pub struct Index {
     pub paths: Vec<String>,       // full paths
     pub names_lower: Vec<String>, // basename lowercase
+    pub paths_lower: Vec<String>, // full path lowercase (query: no per-keystroke alloc)
     pub is_dir: Vec<bool>,
     pub built_at: Option<SystemTime>,
 }
@@ -22,7 +23,7 @@ const DENY: &[&str] = &[".cache", "Trash", ".local/share/Trash", "flatpak", ".va
 fn denied(path: &Path, home: &Path) -> bool {
     let Ok(rel) = path.strip_prefix(home) else { return false };
     let s = rel.to_string_lossy();
-    DENY.iter().any(|d| s == *d || s.starts_with(&format!("{d}/")))
+    DENY.iter().any(|d| s == *d || (s.len() > d.len() && s.starts_with(d) && s.as_bytes()[d.len()] == b'/'))
         || s.starts_with(".cache/")
         || s.contains("/.cache/")
 }
@@ -46,7 +47,7 @@ pub fn build_index(home: &Path) -> Index {
         Box::new(move |res| {
             if let Ok(e) = res {
                 let p = e.path();
-                if p.to_string_lossy() == home_s { return ignore::WalkState::Continue; }
+                if p.as_os_str() == home_s.as_str() { return ignore::WalkState::Continue; }
                 let is_dir = e.file_type().map(|f| f.is_dir()).unwrap_or(false);
                 let name = e.file_name().to_string_lossy().to_lowercase();
                 let _ = tx.send((p.to_string_lossy().into_owned(), name, is_dir));
@@ -55,7 +56,7 @@ pub fn build_index(home: &Path) -> Index {
         })
     });
     drop(tx);
-    for (p, n, d) in rx { idx.paths.push(p); idx.names_lower.push(n); idx.is_dir.push(d); }
+    for (p, n, d) in rx { idx.paths_lower.push(p.to_lowercase()); idx.paths.push(p); idx.names_lower.push(n); idx.is_dir.push(d); }
     idx.built_at = Some(SystemTime::now());
     idx
 }
@@ -70,7 +71,7 @@ pub fn cache_path() -> PathBuf {
 // then per entry: u8 is_dir, u32 path_len, path bytes, u32 name_len, name bytes.
 pub fn save_cache(idx: &Index, path: &Path) {
     if let Some(p) = path.parent() { let _ = fs::create_dir_all(p); }
-    let mut buf: Vec<u8> = Vec::with_capacity(idx.paths.iter().map(|p| p.len() + 16).sum());
+    let mut buf: Vec<u8> = Vec::with_capacity(21 + idx.paths.iter().zip(&idx.names_lower).map(|(p, n)| p.len() + n.len() + 9).sum::<usize>());
     buf.extend_from_slice(b"ASTROIDX1");
     let built = idx.built_at.and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0);
     buf.extend_from_slice(&built.to_le_bytes());
@@ -95,13 +96,15 @@ pub fn load_cache(path: &Path) -> Option<Index> {
     let built = rd_u64(&buf, &mut pos)?;
     let count = rd_u32(&buf, &mut pos)? as usize;
     let mut idx = Index { built_at: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(built)), ..Default::default() };
-    idx.paths.reserve(count); idx.names_lower.reserve(count); idx.is_dir.reserve(count);
+    let count = count.min(buf.len() / 10 + 1); // corrupt cache cannot force huge alloc
+    idx.paths.reserve(count); idx.names_lower.reserve(count); idx.paths_lower.reserve(count); idx.is_dir.reserve(count);
     for _ in 0..count {
         let is_dir = *buf.get(pos)? != 0; pos += 1;
         let pl = rd_u32(&buf, &mut pos)? as usize;
         let p = String::from_utf8_lossy(buf.get(pos..pos+pl)?).into_owned(); pos += pl;
         let nl = rd_u32(&buf, &mut pos)? as usize;
         let n = String::from_utf8_lossy(buf.get(pos..pos+nl)?).into_owned(); pos += nl;
+        idx.paths_lower.push(p.to_lowercase());
         idx.paths.push(p); idx.names_lower.push(n); idx.is_dir.push(is_dir);
     }
     Some(idx)
@@ -131,13 +134,16 @@ pub fn query(idx: &Index, q_raw: &str, cap: usize) -> Vec<usize> {
         let rank = if name == &q { 0 }
             else if name.starts_with(&q) { 1 }
             else if memchr::memmem::find(name.as_bytes(), qb).is_some() { 2 }
-            else if idx.paths[i].to_lowercase().contains(&q) { 3 }
+            else if memchr::memmem::find(idx.paths_lower[i].as_bytes(), qb).is_some() { 3 }
             else if q.len() >= 3 && is_subsequence(&q, name) { 4 }
             else { continue };
         scored.push((rank, name.len(), i));
     }
+    if scored.len() > cap && cap > 0 {
+        scored.select_nth_unstable(cap - 1);
+        scored.truncate(cap);
+    }
     scored.sort_unstable();
-    scored.truncate(cap);
     scored.into_iter().map(|(_, _, i)| i).collect()
 }
 
@@ -204,6 +210,29 @@ mod tests {
         let fuzzy = query(&idx, "rpt", 200);
         assert!(!fuzzy.is_empty());
         let _ = fs::remove_dir_all(&base);
+    }
+    #[test]
+    fn denied_table() {
+        let home = Path::new("/home/x");
+        assert!(denied(Path::new("/home/x/.cache"), home));
+        assert!(denied(Path::new("/home/x/.cache/y"), home));
+        assert!(denied(Path::new("/home/x/a/.cache/y"), home));
+        assert!(!denied(Path::new("/home/x/.cachefile"), home));
+        assert!(denied(Path::new("/home/x/snap/pkg"), home));
+        assert!(!denied(Path::new("/home/x/snapshot/a"), home));
+        assert!(!denied(Path::new("/home/x/Documents/a.pdf"), home));
+    }
+    #[test]
+    fn query_cap_keeps_best() {
+        let mut idx = Index::default();
+        for i in 0..500 {
+            let p = format!("/h/report{i:03}.txt");
+            idx.paths_lower.push(p.clone()); idx.paths.push(p);
+            idx.names_lower.push(format!("report{i:03}.txt")); idx.is_dir.push(false);
+        }
+        let hits = query(&idx, "report", 10);
+        assert_eq!(hits.len(), 10);
+        assert_eq!(idx.names_lower[hits[0]], "report000.txt");
     }
     #[test]
     fn cache_roundtrip() {

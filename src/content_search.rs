@@ -284,7 +284,13 @@ impl ParsedQuery {
     ) -> bool {
         let ext = extension_of(file_name);
         if !self.extensions.is_empty() {
-            if is_dir || !self.extensions.iter().any(|e| e == &ext) {
+            // Compound extensions work too: ext:tar.gz matches "x.tar.gz"
+            // but not "x.gz" or "x.tar.gzx".
+            let name_lower = file_name.to_ascii_lowercase();
+            let hit = self.extensions.iter().any(|e| {
+                e == &ext || (e.contains('.') && name_lower.ends_with(&format!(".{e}")))
+            });
+            if is_dir || !hit {
                 return false;
             }
         }
@@ -385,6 +391,9 @@ fn parse_size_filter(value: &str) -> Option<Vec<SizeFilter>> {
     if let Some((a, b)) = value.split_once("..") {
         let lo = parse_size_value(a)?;
         let hi = parse_size_value(b)?;
+        if lo > hi {
+            return None; // reversed range: flag it, don't match nothing silently
+        }
         return Some(vec![
             SizeFilter { cmp: Cmp::Gte, bytes: lo },
             SizeFilter { cmp: Cmp::Lte, bytes: hi },
@@ -450,6 +459,9 @@ fn parse_date_filter(value: &str) -> Option<DateFilter> {
     if let Some((a, b)) = value.split_once("..") {
         let (start, _) = parse_date_interval(a)?;
         let (_, end) = parse_date_interval(b)?;
+        if start >= end {
+            return None; // reversed range
+        }
         return Some(DateFilter { start: Some(start), end: Some(end) });
     }
     let (cmp, rest) = split_cmp(value);
@@ -658,7 +670,7 @@ pub fn search_each(
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            state.consider(root, &name, false, md.len(), md.modified().ok(), on_hit);
+            state.consider(root, &name, false, md.is_file(), md.len(), md.modified().ok(), on_hit);
         }
         Err(_) => state.outcome.errors += 1,
     }
@@ -680,6 +692,11 @@ struct WalkState<'a> {
 impl WalkState<'_> {
     fn walk_dir(&mut self, dir: &Path, depth: usize, on_hit: &mut dyn FnMut(SearchHit) -> bool) {
         if self.stopped || self.cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        // max_depth counts entry levels below the root: Some(1) = the root's
+        // children only, Some(0) = nothing at all.
+        if self.options.max_depth == Some(0) {
             return;
         }
         let entries = match fs::read_dir(dir) {
@@ -721,7 +738,7 @@ impl WalkState<'_> {
             }
             self.outcome.scanned += 1;
             let is_dir = ft.is_dir();
-            self.consider(&path, &name, is_dir, md.len(), md.modified().ok(), on_hit);
+            self.consider(&path, &name, is_dir, ft.is_file(), md.len(), md.modified().ok(), on_hit);
             if is_dir
                 && !self.stopped
                 && !self.options.skip_dirs.iter().any(|d| d == &name)
@@ -737,6 +754,7 @@ impl WalkState<'_> {
         path: &Path,
         name: &str,
         is_dir: bool,
+        is_file: bool,
         size: u64,
         modified: Option<SystemTime>,
         on_hit: &mut dyn FnMut(SearchHit) -> bool,
@@ -756,8 +774,10 @@ impl WalkState<'_> {
         let all_in_name = name_hits.iter().all(|&h| h);
         let any_in_name = name_hits.iter().any(|&h| h) || !p.name_terms.is_empty();
 
+        // Only regular files are ever opened: opening a FIFO blocks until a
+        // writer appears, and devices/sockets are not searchable text.
         let want_content = self.options.search_content
-            && !is_dir
+            && is_file
             && p.needs_content()
             && (!all_in_name
                 || !p.content_terms.is_empty()
@@ -790,10 +810,13 @@ impl WalkState<'_> {
             }
             return;
         }
-        let Some(bytes) = read_capped(path, self.options.max_content_bytes) else {
+        let Some(raw) = read_capped(path, self.options.max_content_bytes) else {
             self.outcome.errors += 1;
             return;
         };
+        // UTF-16 text (common from Windows editors) is full of NUL bytes and
+        // would be misclassified as binary; decode BOM-marked UTF-16 first.
+        let bytes = decode_utf16_bom(&raw).unwrap_or(raw);
         if memchr::memchr(0, &bytes[..bytes.len().min(8192)]).is_some() {
             self.outcome.skipped_binary += 1;
             if all_in_name && p.content_terms.is_empty() {
@@ -877,9 +900,28 @@ impl WalkState<'_> {
 /// the metadata size against the cap, this guards against growth races.
 fn read_capped(path: &Path, cap: u64) -> Option<Vec<u8>> {
     let mut f = fs::File::open(path).ok()?;
+    // Re-check on the open handle: if the path was swapped for a FIFO/device
+    // after the walk, do not read from it.
+    if !f.metadata().map(|m| m.is_file()).unwrap_or(false) {
+        return None;
+    }
     let mut buf = Vec::with_capacity(cap.min(64 * 1024) as usize);
     f.by_ref().take(cap).read_to_end(&mut buf).ok()?;
     Some(buf)
+}
+
+/// If `bytes` start with a UTF-16 BOM, decode to UTF-8 bytes.
+fn decode_utf16_bom(bytes: &[u8]) -> Option<Vec<u8>> {
+    let (le, rest) = match bytes {
+        [0xFF, 0xFE, rest @ ..] => (true, rest),
+        [0xFE, 0xFF, rest @ ..] => (false, rest),
+        _ => return None,
+    };
+    let units: Vec<u16> = rest
+        .chunks_exact(2)
+        .map(|c| if le { u16::from_le_bytes([c[0], c[1]]) } else { u16::from_be_bytes([c[0], c[1]]) })
+        .collect();
+    Some(String::from_utf16_lossy(&units).into_bytes())
 }
 
 /// (1-based line number, trimmed line text truncated to ~160 chars).
@@ -891,8 +933,14 @@ fn snippet_at(bytes: &[u8], pos: usize) -> (Option<usize>, Option<String>) {
     let line = String::from_utf8_lossy(&bytes[start..end]);
     let line = line.trim();
     let snippet = if line.chars().count() > 160 {
-        let cut: String = line.chars().take(157).collect();
-        format!("{cut}…")
+        // Centre the window on the match so the snippet actually shows it
+        // (a match 500 chars into a long line was previously invisible).
+        let match_char = String::from_utf8_lossy(&bytes[start..pos]).trim_start().chars().count();
+        let skip = match_char.saturating_sub(60);
+        let window: String = line.chars().skip(skip).take(157).collect();
+        let prefix = if skip > 0 { "…" } else { "" };
+        let suffix = if skip + 157 < line.chars().count() { "…" } else { "" };
+        format!("{prefix}{window}{suffix}")
     } else {
         line.to_string()
     };
@@ -1155,4 +1203,68 @@ mod tests {
         assert_eq!(names(&run(&f, "needle")), ["one.txt"]);
         assert!(run(&t.0.join("nope"), "needle").hits.is_empty());
     }
+
+    #[test]
+    fn fifo_content_is_never_opened() {
+        let td = TempDir::new("fifo");
+        let fifo = td.0.join("pipe.txt");
+        let ok = std::process::Command::new("mkfifo").arg(&fifo).status().map(|s| s.success()).unwrap_or(false);
+        if !ok { return; }
+        let root = td.0.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let out = search(&root, &ParsedQuery::parse("content:needle"), &SearchOptions::default(), &AtomicBool::new(false));
+            let _ = tx.send(out.hits.len());
+        });
+        let hits = rx.recv_timeout(Duration::from_secs(5)).expect("search hung opening a FIFO");
+        assert_eq!(hits, 0);
+    }
+    #[test]
+    fn snippet_centers_on_match_in_long_line() {
+        let mut line = vec![b'x'; 500];
+        line.extend_from_slice(b" needle here ");
+        line.extend_from_slice(&[b'y'; 500]);
+        let pos = 501;
+        let (_, snippet) = snippet_at(&line, pos);
+        assert!(snippet.unwrap().contains("needle"), "snippet must contain the match");
+    }
+    #[test]
+    fn reversed_ranges_are_invalid_filters() {
+        let q = ParsedQuery::parse("size:20mb..1mb");
+        assert!(!q.invalid_filters.is_empty(), "{q:?}");
+        assert!(q.sizes.is_empty());
+        let q = ParsedQuery::parse("date:2026-02-01..2026-01-01");
+        assert!(!q.invalid_filters.is_empty(), "{q:?}");
+        assert!(q.dates.is_empty());
+    }
+    #[test]
+    fn ext_filter_matches_compound_extension() {
+        let q = ParsedQuery::parse("ext:tar.gz");
+        assert!(q.matches_filters("backup.tar.gz", false, 10, None));
+        assert!(!q.matches_filters("backup.gz", false, 10, None));
+        assert!(!q.matches_filters("backup.tar.gzx", false, 10, None));
+    }
+    #[test]
+    fn max_depth_zero_means_no_entries() {
+        let td = TempDir::new("depth0");
+        td.write("a.txt", b"needle");
+        let opts = SearchOptions { max_depth: Some(0), ..SearchOptions::default() };
+        let out = search(&td.0, &ParsedQuery::parse("needle"), &opts, &AtomicBool::new(false));
+        assert!(out.hits.is_empty(), "{:?}", out.hits);
+        let opts = SearchOptions { max_depth: Some(1), ..SearchOptions::default() };
+        let out = search(&td.0, &ParsedQuery::parse("needle"), &opts, &AtomicBool::new(false));
+        assert_eq!(out.hits.len(), 1);
+    }
+    #[test]
+    fn utf16le_text_content_is_searched() {
+        let td = TempDir::new("utf16");
+        let text = "hello needle world\nsecond line\n";
+        let mut bytes = vec![0xFF, 0xFE];
+        for u in text.encode_utf16() { bytes.extend_from_slice(&u.to_le_bytes()); }
+        td.write("notes.txt", &bytes);
+        let out = run(&td.0, "content:needle");
+        assert_eq!(names(&out), ["notes.txt"], "{out:?}");
+        assert_eq!(out.hits[0].line, Some(1));
+    }
+
 }

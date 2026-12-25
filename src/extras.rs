@@ -18,32 +18,43 @@ pub fn bulk_rename_plan(paths: &[PathBuf], pattern: &str) -> Vec<(PathBuf, PathB
             _ => (name.as_str(), ""),
         };
         let parent_name = src.parent().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let mut new_name = pattern.to_string();
-        // {n:03} style first
-        loop {
-            let Some(start) = new_name.find("{n:") else { break };
-            let Some(end) = new_name[start..].find('}') else { break };
-            let spec = &new_name[start + 3..start + end];
-            let width: usize = spec.trim_start_matches('0').parse().unwrap_or(0);
-            let num = format!("{:0width$}", i + 1, width = width);
-            new_name = format!("{}{}{}", &new_name[..start], num, &new_name[start + end + 1..]);
+        // Single-pass substitution: braces that are literally part of the
+        // original name (a file called "{ext}.txt") must not be expanded.
+        let mut new_name = String::new();
+        let mut rest = pattern;
+        while let Some(open) = rest.find('{') {
+            new_name.push_str(&rest[..open]);
+            let Some(close) = rest[open..].find('}') else { new_name.push_str(&rest[open..]); rest = ""; break };
+            let token = &rest[open + 1..open + close];
+            match token {
+                "n" => new_name.push_str(&(i + 1).to_string()),
+                "name" => new_name.push_str(stem),
+                "ext" => new_name.push_str(ext),
+                "parent" => new_name.push_str(&parent_name),
+                _ if token.starts_with("n:") => {
+                    // {n:03} zero-padded; width capped so a typo like
+                    // {n:999999} cannot allocate a huge name.
+                    let width: usize = token[2..].trim_start_matches('0').parse().unwrap_or(0);
+                    new_name.push_str(&format!("{:0width$}", i + 1, width = width.min(18)));
+                }
+                _ => { new_name.push('{'); new_name.push_str(token); new_name.push('}'); }
+            }
+            rest = &rest[open + close + 1..];
         }
-        new_name = new_name
-            .replace("{n}", &(i + 1).to_string())
-            .replace("{name}", stem)
-            .replace("{ext}", ext)
-            .replace("{parent}", &parent_name);
+        new_name.push_str(rest);
         // If pattern has no {ext} and original had an extension and pattern
         // doesn't already end with it, keep extension (Explorer-like).
         if !pattern.contains("{ext}") && !ext.is_empty() && !new_name.ends_with(&format!(".{ext}")) {
             new_name = format!("{new_name}.{ext}");
         }
         let dst = src.parent().map(|p| p.join(&new_name)).unwrap_or_else(|| PathBuf::from(&new_name));
-        let err = if new_name.is_empty() || new_name.contains('/') {
+        let err = if new_name.is_empty() || new_name.contains('/') || new_name == "." || new_name == ".." {
             Some("invalid name".to_string())
         } else if !seen.insert(dst.clone()) {
             Some("duplicate in plan".to_string())
-        } else if dst.exists() && dst != *src && !src_set.contains(&dst) {
+        } else if dst.symlink_metadata().is_ok() && dst != *src && !src_set.contains(&dst) {
+            // symlink_metadata, not exists(): a broken symlink still
+            // occupies the name and must not be silently overwritten.
             Some("already exists".to_string())
         } else { None };
         out.push((src.clone(), dst, err));
@@ -55,15 +66,38 @@ pub fn bulk_rename_plan(paths: &[PathBuf], pattern: &str) -> Vec<(PathBuf, PathB
 pub fn bulk_rename_execute(plan: &[(PathBuf, PathBuf, Option<String>)]) -> Result<Vec<(PathBuf, PathBuf)>, String> {
     if plan.iter().any(|(_, _, e)| e.is_some()) { return Err("plan has collisions".into()); }
     let mut temps: Vec<(PathBuf, PathBuf, PathBuf)> = Vec::new(); // src, tmp, dst
+    // Roll back everything already moved if any step fails, so a failed
+    // bulk rename never leaves files stranded under temp names.
+    let rollback = |temps: &[(PathBuf, PathBuf, PathBuf)], done: &[(PathBuf, PathBuf)]| {
+        for (src, tmp, dst) in temps {
+            if done.iter().any(|(s, _)| s == src) {
+                let _ = fs::rename(dst, src);
+            } else {
+                let _ = fs::rename(tmp, src);
+            }
+        }
+    };
     for (i, (src, dst, _)) in plan.iter().enumerate() {
         if src == dst { continue; }
-        let tmp = src.with_file_name(format!(".astro-rename-{}-{i}", std::process::id()));
-        fs::rename(src, &tmp).map_err(|e| e.to_string())?;
+        // Pick a temp name that is actually free (never overwrite a leftover).
+        let mut tmp = src.with_file_name(format!(".astro-rename-{}-{i}", std::process::id()));
+        let mut n = 0;
+        while tmp.symlink_metadata().is_ok() {
+            n += 1;
+            tmp = src.with_file_name(format!(".astro-rename-{}-{i}-{n}", std::process::id()));
+        }
+        if let Err(e) = fs::rename(src, &tmp) {
+            rollback(&temps, &[]);
+            return Err(format!("{}: {e}", src.display()));
+        }
         temps.push((src.clone(), tmp, dst.clone()));
     }
-    let mut done = Vec::new();
+    let mut done: Vec<(PathBuf, PathBuf)> = Vec::new();
     for (src, tmp, dst) in &temps {
-        fs::rename(tmp, dst).map_err(|e| e.to_string())?;
+        if let Err(e) = fs::rename(tmp, dst) {
+            rollback(&temps, &done);
+            return Err(format!("{}: {e}", dst.display()));
+        }
         done.push((src.clone(), dst.clone()));
     }
     Ok(done)
@@ -93,7 +127,9 @@ pub fn git_branch(root: &Path) -> String {
     let head_path = if head.exists() { head } else {
         let Ok(text) = fs::read_to_string(root.join(".git")) else { return String::new() };
         let Some(dir) = text.trim().strip_prefix("gitdir:") else { return String::new() };
-        PathBuf::from(dir.trim()).join("HEAD")
+        let dir = PathBuf::from(dir.trim());
+        // A relative gitdir is relative to the worktree root, not the CWD.
+        if dir.is_absolute() { dir.join("HEAD") } else { root.join(dir).join("HEAD") }
     };
     let Ok(text) = fs::read_to_string(head_path) else { return String::new() };
     let t = text.trim();
@@ -177,12 +213,18 @@ pub fn save_session(tabs: &[PathBuf], pinned: &HashSet<PathBuf>, active: usize, 
     if let Some(p) = path.parent() { let _ = fs::create_dir_all(p); }
     let mut s = String::new();
     for t in tabs { s.push_str(&format!("tab\t{}\n", t.display())); }
-    for t in tabs { if pinned.contains(t) { s.push_str(&format!("pinned\t{}\n", t.display())); } }
+    let mut pinned_sorted: Vec<&PathBuf> = pinned.iter().collect();
+    pinned_sorted.sort();
+    for t in pinned_sorted { s.push_str(&format!("pinned\t{}\n", t.display())); }
     s.push_str(&format!("active\t{active}\ndual\t{}\npane2\t{}\n", dual as u8, pane2.display()));
     let _ = fs::write(path, s);
 }
 pub fn load_session() -> Option<(Vec<PathBuf>, HashSet<PathBuf>, usize, bool, Option<PathBuf>)> {
     let text = fs::read_to_string(session_path()).ok()?;
+    parse_session(&text)
+}
+
+fn parse_session(text: &str) -> Option<(Vec<PathBuf>, HashSet<PathBuf>, usize, bool, Option<PathBuf>)> {
     let mut tabs = Vec::new(); let mut pinned = HashSet::new();
     let mut active = 0usize; let mut dual = false; let mut pane2 = None;
     for line in text.lines() {
@@ -196,7 +238,12 @@ pub fn load_session() -> Option<(Vec<PathBuf>, HashSet<PathBuf>, usize, bool, Op
             _ => {}
         }
     }
-    if tabs.is_empty() { None } else { Some((tabs, pinned, active.min(usize::MAX), dual, pane2)) }
+    if tabs.is_empty() { None } else {
+        // Clamp: a stale/corrupt active index must not point past the tabs
+        // that still exist (some saved tabs may have been deleted since).
+        let active = active.min(tabs.len() - 1);
+        Some((tabs, pinned, active, dual, pane2))
+    }
 }
 
 // ---------- GTK bookmarks + mounts ----------
@@ -225,12 +272,22 @@ pub fn gtk_bookmarks() -> Vec<(String, PathBuf)> {
 
 pub fn mounts() -> Vec<(String, PathBuf)> {
     // /proc/mounts: show user/removable mounts under /media, /run/media, /mnt
+    match fs::read_to_string("/proc/mounts") {
+        Ok(text) => parse_mounts(&text),
+        Err(_) => Vec::new(),
+    }
+}
+
+fn parse_mounts(text: &str) -> Vec<(String, PathBuf)> {
     let mut out = Vec::new();
-    if let Ok(text) = fs::read_to_string("/proc/mounts") {
+    {
         for line in text.lines() {
             let cols: Vec<&str> = line.split_whitespace().collect();
             if cols.len() < 3 { continue; }
-            let mp = cols[1].replace("\\040", " ");
+            // /proc/mounts escapes space/tab/newline/backslash as octal.
+            let mp = cols[1]
+                .replace("\\040", " ").replace("\\011", "\t")
+                .replace("\\012", "\n").replace("\\134", "\\");
             let fstype = cols[2];
             if matches!(fstype, "proc"|"sysfs"|"devtmpfs"|"tmpfs"|"cgroup"|"cgroup2"|"devpts"|"mqueue"|"securityfs"|"debugfs"|"tracefs"|"fusectl"|"configfs"|"pstore"|"bpf"|"hugetlbfs"|"autofs"|"binfmt_misc"|"efivarfs"|"ramfs"|"squashfs") { continue; }
             if mp.starts_with("/media/") || mp.starts_with("/run/media/") || mp.starts_with("/mnt/") {
@@ -283,11 +340,18 @@ pub fn restore_trash(item: &TrashItem) -> Result<PathBuf, String> {
 /// Restore most recently trashed items whose original path is in `originals`
 /// (used for undo-trash). Returns count restored.
 pub fn restore_by_originals(originals: &[PathBuf]) -> usize {
-    let items = trash_items();
+    restore_by_originals_from(&trash_items(), originals)
+}
+
+fn restore_by_originals_from(items: &[TrashItem], originals: &[PathBuf]) -> usize {
+    let mut used: HashSet<&Path> = HashSet::new();
     let mut n = 0;
     for orig in originals {
-        // newest matching
-        if let Some(item) = items.iter().find(|i| &i.original == orig) {
+        // Newest matching item not already restored in this call: undoing
+        // two deletions of the same path must restore both copies, not
+        // retry (and fail on) the same trash entry twice.
+        if let Some(item) = items.iter().find(|i| &i.original == orig && !used.contains(i.info_path.as_path())) {
+            used.insert(item.info_path.as_path());
             if restore_trash(item).is_ok() { n += 1; }
         }
     }
@@ -365,8 +429,81 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
     #[test]
+    fn session_parse_clamps_active_and_mounts_decode_escapes() {
+        let dir = std::env::temp_dir();
+        let text = format!("tab\t{0}\nactive\t9\ndual\t1\n", dir.display());
+        let (tabs, _, active, dual, _) = parse_session(&text).unwrap();
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(active, 0, "active must clamp to existing tabs");
+        assert!(dual);
+        let m = parse_mounts("/dev/sdb1 /media/user/My\\040Drive\\134x vfat rw 0 0\nproc /proc proc rw 0 0\n");
+        assert_eq!(m.len(), 1);
+        assert_eq!(m[0].1, PathBuf::from("/media/user/My Drive\\x"));
+    }
+    #[test]
+    fn restore_duplicate_originals_restores_both() {
+        let base = std::env::temp_dir().join(format!("astro-trash-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base); fs::create_dir_all(&base).unwrap();
+        let original = base.join("doc.txt");
+        let mk = |name: &str, content: &[u8]| {
+            let trashed = base.join(name); fs::write(&trashed, content).unwrap();
+            let info = base.join(format!("{name}.trashinfo")); fs::write(&info, b"").unwrap();
+            TrashItem { name: name.into(), original: original.clone(), trashed_path: trashed, info_path: info, deletion_date: String::new() }
+        };
+        let items = vec![mk("doc.txt.2", b"newer"), mk("doc.txt.1", b"older")];
+        let n = restore_by_originals_from(&items, &[original.clone(), original.clone()]);
+        assert_eq!(n, 2, "both trashed copies must be restored");
+        // First restore lands on the original name, second gets a unique name.
+        let contents: Vec<Vec<u8>> = fs::read_dir(&base).unwrap().flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("doc"))
+            .map(|e| fs::read(e.path()).unwrap()).collect();
+        assert!(contents.iter().any(|c| c == b"newer") && contents.iter().any(|c| c == b"older"), "{contents:?}");
+        let _ = fs::remove_dir_all(&base);
+    }
+    #[test]
     fn trashinfo_parse_logic() {
         // percent_decode integration used by trash restore
         assert_eq!(crate::percent_decode("/home/u/My%20File.txt"), "/home/u/My File.txt");
     }
+
+    #[test]
+    fn bulk_rename_literal_braces_width_and_collisions() {
+        let base = std::env::temp_dir().join(format!("astro-bulk2-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base); fs::create_dir_all(&base).unwrap();
+        let weird = base.join("{ext}.txt"); fs::write(&weird, b"x").unwrap();
+        let plan = bulk_rename_plan(&[weird], "{name}");
+        assert_eq!(plan[0].1.file_name().unwrap(), "{ext}.txt", "braces in the real name must not be re-substituted");
+        assert!(plan[0].2.is_none(), "{:?}", plan[0].2);
+        let a = base.join("a.txt"); fs::write(&a, b"x").unwrap();
+        let plan = bulk_rename_plan(&[a.clone()], "n{n:999999}");
+        assert!(plan[0].1.file_name().unwrap().len() < 40, "width must be capped: {:?}", plan[0].1);
+        let noext = base.join("noext"); fs::write(&noext, b"x").unwrap();
+        let plan = bulk_rename_plan(&[noext], "..");
+        assert!(plan[0].2.is_some(), "\"..\" is not a valid new name");
+        std::os::unix::fs::symlink(base.join("nowhere"), base.join("taken.txt")).unwrap();
+        let plan = bulk_rename_plan(&[a], "taken");
+        assert!(plan[0].2.is_some(), "broken symlink at destination is still a collision");
+        let _ = fs::remove_dir_all(&base);
+    }
+    #[test]
+    fn bulk_rename_execute_rolls_back_on_failure() {
+        let base = std::env::temp_dir().join(format!("astro-bulk3-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base); fs::create_dir_all(&base).unwrap();
+        let src = base.join("a.txt"); fs::write(&src, b"data").unwrap();
+        let plan = vec![(src.clone(), base.join("missing-dir/b.txt"), None)];
+        assert!(bulk_rename_execute(&plan).is_err());
+        assert_eq!(fs::read(&src).unwrap(), b"data", "original name must be restored after failure");
+        let _ = fs::remove_dir_all(&base);
+    }
+    #[test]
+    fn git_branch_relative_gitdir() {
+        let base = std::env::temp_dir().join(format!("astro-git-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("real-git")).unwrap();
+        fs::write(base.join("real-git/HEAD"), "ref: refs/heads/feature-x\n").unwrap();
+        fs::write(base.join(".git"), "gitdir: real-git\n").unwrap();
+        assert_eq!(git_branch(&base), "feature-x");
+        let _ = fs::remove_dir_all(&base);
+    }
+
 }

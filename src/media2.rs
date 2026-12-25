@@ -95,18 +95,47 @@ fn run_tool(cmd: &mut Command, timeout: Duration, capture_stdout: bool) -> Resul
         .spawn()
         .map_err(|e| e.to_string())?;
 
+    // Drain both pipes fully (a chatty tool must not deadlock or eat RAM):
+    // stdout is kept up to a cap and truncation is flagged — for archive
+    // listings a silently truncated listing could hide unsafe entries, so
+    // the caller gets an error instead. Stderr keeps only its tail.
+    const STDOUT_CAP: usize = 64 * 1024 * 1024;
     let stdout_thread = child.stdout.take().map(|mut pipe| {
         std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = pipe.read_to_end(&mut buf);
-            buf
+            let mut buf: Vec<u8> = Vec::new();
+            let mut truncated = false;
+            let mut chunk = [0u8; 16384];
+            loop {
+                match pipe.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if buf.len() + n <= STDOUT_CAP {
+                            buf.extend_from_slice(&chunk[..n]);
+                        } else {
+                            truncated = true;
+                        }
+                    }
+                }
+            }
+            (buf, truncated)
         })
     });
     let stderr_thread = child.stderr.take().map(|mut pipe| {
         std::thread::spawn(move || {
-            let mut buf = String::new();
-            let _ = pipe.read_to_string(&mut buf);
-            buf
+            let mut keep: Vec<u8> = Vec::new();
+            let mut chunk = [0u8; 8192];
+            loop {
+                match pipe.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        keep.extend_from_slice(&chunk[..n]);
+                        if keep.len() > 8192 {
+                            keep.drain(..keep.len() - 8192);
+                        }
+                    }
+                }
+            }
+            String::from_utf8_lossy(&keep).into_owned()
         })
     });
 
@@ -132,12 +161,14 @@ fn run_tool(cmd: &mut Command, timeout: Duration, capture_stdout: bool) -> Resul
         }
     };
 
-    let stdout = stdout_thread
+    let (stdout_bytes, stdout_truncated) = stdout_thread
         .and_then(|t| t.join().ok())
-        .map(|b| String::from_utf8_lossy(&b).into_owned())
         .unwrap_or_default();
+    let stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
     let stderr = stderr_thread.and_then(|t| t.join().ok()).unwrap_or_default();
-    if status.success() {
+    if status.success() && stdout_truncated {
+        Err("tool output was too large — stopped for safety".to_string())
+    } else if status.success() {
         Ok(stdout)
     } else {
         let detail = stderr.trim();
@@ -160,20 +191,31 @@ fn non_empty_file(path: &Path) -> bool {
     fs::metadata(path).map(|m| m.is_file() && m.len() > 0).unwrap_or(false)
 }
 
-/// A unique temp PNG path, removed on drop.
+/// A unique temp PNG path inside its own private (0700) directory,
+/// removed on drop. A shared predictable /tmp folder would let another
+/// local user pre-plant a symlink and redirect a renderer's output.
 struct TempPng(PathBuf);
 impl TempPng {
     fn new(tag: &str) -> Result<TempPng, String> {
+        use std::os::unix::fs::DirBuilderExt;
         static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let dir = std::env::temp_dir().join("astro-files-media2");
-        fs::create_dir_all(&dir)
-            .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-        let name = format!(
-            "{tag}-{}-{}.png",
-            std::process::id(),
-            COUNTER.fetch_add(1, Ordering::Relaxed)
-        );
-        Ok(TempPng(dir.join(name)))
+        for _ in 0..100 {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let dir = std::env::temp_dir().join(format!(
+                "astro-files-media2-{}-{}-{nanos}",
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::Relaxed)
+            ));
+            match fs::DirBuilder::new().mode(0o700).create(&dir) {
+                Ok(()) => return Ok(TempPng(dir.join(format!("{tag}.png")))),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("cannot create {}: {e}", dir.display())),
+            }
+        }
+        Err("could not create a private temp folder".to_string())
     }
     fn path(&self) -> &Path {
         &self.0
@@ -182,6 +224,9 @@ impl TempPng {
 impl Drop for TempPng {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.0);
+        if let Some(dir) = self.0.parent() {
+            let _ = fs::remove_dir(dir);
+        }
     }
 }
 
@@ -209,15 +254,18 @@ fn checked_max(max: u32) -> Result<u32, String> {
 /// `(width, height, rgba)` — the same shape `decode_thumbnail` in main.rs
 /// returns, ready for `egui::ColorImage::from_rgba_unmultiplied`.
 fn decode_png_fit(png: &Path, max: u32) -> Result<(usize, usize, Vec<u8>), String> {
+    // Reject absurd dimensions from the header *before* decoding allocates
+    // the pixel buffer.
+    let (w, h) = image::image_dimensions(png).map_err(|e| e.to_string())?;
+    if w as u64 * h as u64 > 60_000_000 {
+        return Err("rendered thumbnail is unreasonably large".to_string());
+    }
     let img = image::ImageReader::open(png)
         .map_err(|e| e.to_string())?
         .with_guessed_format()
         .map_err(|e| e.to_string())?
         .decode()
         .map_err(|e| e.to_string())?;
-    if img.width() as u64 * img.height() as u64 > 60_000_000 {
-        return Err("rendered thumbnail is unreasonably large".to_string());
-    }
     let img = if img.width() > max || img.height() > max {
         img.resize(max, max, FilterType::Triangle)
     } else {
@@ -672,6 +720,9 @@ pub struct ExtArchiveEntry {
     /// date. Naive listing times are treated as UTC, so this can be off by
     /// the local UTC offset — fine for display/sorting.
     pub modified: Option<i64>,
+    /// Symlink or hardlink entry. Extraction excludes these: a link entry
+    /// followed by a file entry under it is the classic archive escape.
+    pub is_link: bool,
 }
 
 /// True if `7z`/`7zz`/`7za` or `bsdtar` is on `PATH`.
@@ -784,6 +835,16 @@ pub fn extract_ext_archive(path: &Path, dest: &Path) -> Result<usize, String> {
     fs::create_dir_all(dest).map_err(|e| format!("cannot create {}: {e}", dest.display()))?;
     let dest_abs = fs::canonicalize(dest).unwrap_or_else(|_| dest.to_path_buf());
 
+    // Link entries are excluded from extraction (like archive.rs skips
+    // symlink entries): extracting a link and then a file "under" it would
+    // write outside dest before any post-check could run.
+    let links: Vec<&str> = entries.iter().filter(|e| e.is_link).map(|e| e.name.as_str()).collect();
+    if links.iter().any(|n| n.contains(['*', '?', '!', '[', ']'])) {
+        return Err(format!(
+            "{}: contains a link entry with a name that cannot be safely excluded — extraction refused",
+            path.display()
+        ));
+    }
     let seven = seven_zip_tool();
     let bsdtar = which("bsdtar");
     if seven.is_none() && bsdtar.is_none() {
@@ -793,7 +854,11 @@ pub fn extract_ext_archive(path: &Path, dest: &Path) -> Result<usize, String> {
     let mut extracted = false;
     if let Some(tool) = &seven {
         let mut cmd = Command::new(tool);
-        cmd.args(["x", "-y", &format!("-o{}", dest_abs.display())]).arg(&input);
+        cmd.args(["x", "-y", &format!("-o{}", dest_abs.display())]);
+        for link in &links {
+            cmd.arg(format!("-x!{link}"));
+        }
+        cmd.arg(&input);
         match run_tool(&mut cmd, Duration::from_secs(600), true) {
             Ok(_) => extracted = true,
             Err(e) => errors.push(format!("7z: {e}")),
@@ -805,6 +870,9 @@ pub fn extract_ext_archive(path: &Path, dest: &Path) -> Result<usize, String> {
             cmd.args(["-x", "-f"]).arg(&input)
                 .arg("-C").arg(&dest_abs)
                 .args(["--no-same-owner", "--no-same-permissions"]);
+            for link in &links {
+                cmd.arg("--exclude").arg(link);
+            }
             match run_tool(&mut cmd, Duration::from_secs(600), true) {
                 Ok(_) => extracted = true,
                 Err(e) => errors.push(format!("bsdtar: {e}")),
@@ -913,12 +981,15 @@ fn clean_entries(entries: Vec<ExtArchiveEntry>) -> Vec<ExtArchiveEntry> {
 /// separators are converted to `/`.
 pub fn parse_7z_slt(text: &str) -> Vec<ExtArchiveEntry> {
     let mut entries = Vec::new();
+    // Normalise CRLF so block splitting works on Windows-produced listings.
+    let text = text.replace("\r\n", "\n");
     for block in text.split("\n\n") {
         let mut path: Option<String> = None;
         let mut size: Option<u64> = None;
         let mut folder: Option<bool> = None;
         let mut attributes = String::new();
         let mut modified: Option<i64> = None;
+        let mut is_link = false;
         for line in block.lines() {
             let Some((key, value)) = line.split_once(" = ") else { continue };
             let value = value.trim();
@@ -928,8 +999,13 @@ pub fn parse_7z_slt(text: &str) -> Vec<ExtArchiveEntry> {
                 "Folder" => folder = Some(value == "+"),
                 "Attributes" => attributes = value.to_string(),
                 "Modified" => modified = parse_naive_datetime(value),
+                "Symbolic Link" | "Hard Link" => is_link = true,
                 _ => {}
             }
+        }
+        // Unix mode in Attributes, e.g. "A_ lrwxrwxrwx".
+        if attributes.split_whitespace().any(|t| t.starts_with('l') && t.len() == 10) {
+            is_link = true;
         }
         let Some(raw_path) = path else { continue };
         // Archive header block: has a Path but neither Size nor Folder.
@@ -945,6 +1021,7 @@ pub fn parse_7z_slt(text: &str) -> Vec<ExtArchiveEntry> {
             is_dir,
             size: if is_dir { 0 } else { size.unwrap_or(0) },
             modified,
+            is_link,
         });
     }
     entries
@@ -1019,11 +1096,15 @@ fn parse_bsdtar_line(line: &str) -> Option<ExtArchiveEntry> {
     };
     let name_start = tokens[month_idx + 3].0;
     let mut name = line[name_start..].trim_end().to_string();
-    // Strip link targets.
+    // Strip link targets; remember it was a link (mode 'l' = symlink,
+    // " link to " = hardlink).
+    let mut is_link = mode.starts_with('l');
     if let Some(pos) = name.find(" -> ") {
         name.truncate(pos);
+        is_link = true;
     } else if let Some(pos) = name.find(" link to ") {
         name.truncate(pos);
+        is_link = true;
     }
     let is_dir = mode.starts_with('d') || name.ends_with('/');
     Some(ExtArchiveEntry {
@@ -1031,6 +1112,7 @@ fn parse_bsdtar_line(line: &str) -> Option<ExtArchiveEntry> {
         is_dir,
         size: if is_dir { 0 } else { size },
         modified,
+        is_link,
     })
 }
 
@@ -1075,7 +1157,15 @@ fn parse_naive_datetime(s: &str) -> Option<i64> {
 /// Unix seconds for a civil date/time treated as UTC
 /// (Howard Hinnant's days-from-civil algorithm).
 fn epoch_from_civil(y: i64, m: u32, d: u32, hh: u32, mm: u32, ss: u32) -> Option<i64> {
-    if !(1..=12).contains(&m) || !(1..=31).contains(&d) || hh > 23 || mm > 59 || ss > 60 {
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let dim = match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if d == 0 || d > dim || hh > 23 || mm > 59 || ss > 60 {
         return None;
     }
     let y_adj = if m <= 2 { y - 1 } else { y };
@@ -1231,7 +1321,7 @@ lrwxr-xr-x  0 user group       0 Jan  2  2024 folder/link -> ../target.txt
 
     #[test]
     fn clean_entries_drops_unsafe_names() {
-        let mk = |name: &str| ExtArchiveEntry {
+        let mk = |name: &str| ExtArchiveEntry { is_link: false,
             name: name.to_string(),
             is_dir: false,
             size: 1,
@@ -1332,6 +1422,23 @@ TAG:encoder=LAME 3.100
     }
 
     #[test]
+    fn parse_link_entries_flagged() {
+        let entries = parse_bsdtar_tv(
+            "lrwxr-xr-x  0 user group       0 Jan  2  2024 link -> /etc/passwd\n\
+             -rw-r--r--  0 user group       5 Jan  2  2024 hard link to orig\n\
+             -rw-r--r--  0 user group       5 Jan  2  2024 plain.txt\n",
+        );
+        assert_eq!(entries.len(), 3, "{entries:?}");
+        assert!(entries[0].is_link && entries[0].name == "link");
+        assert!(entries[1].is_link && entries[1].name == "hard");
+        assert!(!entries[2].is_link);
+        let slt = "Path = link\r\nSize = 0\r\nAttributes = A_ lrwxrwxrwx\r\nFolder = -\r\n\r\nPath = f.txt\r\nSize = 3\r\nFolder = -\r\n";
+        let entries = parse_7z_slt(slt);
+        assert_eq!(entries.len(), 2, "CRLF listing: {entries:?}");
+        assert!(entries[0].is_link);
+        assert!(!entries[1].is_link);
+    }
+    #[test]
     fn graceful_errors() {
         let missing = Path::new("/nonexistent/definitely-not-here.svg");
         assert!(svg_thumbnail(missing, 160).is_err());
@@ -1359,4 +1466,56 @@ TAG:encoder=LAME 3.100
         }
         let _ = fs::remove_file(&tmp);
     }
+
+    #[test]
+    fn temp_png_dirs_are_private_and_unique() {
+        use std::os::unix::fs::PermissionsExt;
+        let a = TempPng::new("t").unwrap();
+        let b = TempPng::new("t").unwrap();
+        assert_ne!(a.path().parent(), b.path().parent(), "each temp render gets its own directory");
+        let mode = fs::metadata(a.path().parent().unwrap()).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700, "temp dir must be private, mode={mode:o}");
+    }
+    #[test]
+    fn decode_png_fit_rejects_huge_dimensions_from_header() {
+        // Minimal PNG: signature + IHDR claiming 100000x100000, no IDAT.
+        fn crc32(data: &[u8]) -> u32 {
+            let mut crc = 0xFFFF_FFFFu32;
+            for &b in data {
+                crc ^= b as u32;
+                for _ in 0..8 { crc = if crc & 1 != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 }; }
+            }
+            !crc
+        }
+        let dir = std::env::temp_dir().join(format!("astro-media2-huge-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("huge.png");
+        let mut png: Vec<u8> = vec![137, 80, 78, 71, 13, 10, 26, 10];
+        let mut ihdr: Vec<u8> = b"IHDR".to_vec();
+        ihdr.extend_from_slice(&100_000u32.to_be_bytes());
+        ihdr.extend_from_slice(&100_000u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(&ihdr);
+        png.extend_from_slice(&crc32(&ihdr).to_be_bytes());
+        let idat: Vec<u8> = [b"IDAT".as_slice(), &[0x78, 0x01, 0x01, 0x00, 0x00, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x01]].concat();
+        png.extend_from_slice(&11u32.to_be_bytes());
+        png.extend_from_slice(&idat);
+        png.extend_from_slice(&crc32(&idat).to_be_bytes());
+        png.extend_from_slice(&0u32.to_be_bytes());
+        png.extend_from_slice(b"IEND");
+        png.extend_from_slice(&crc32(b"IEND").to_be_bytes());
+        fs::write(&p, &png).unwrap();
+        let err = decode_png_fit(&p, 160).unwrap_err();
+        assert!(err.contains("large"), "must reject on dimensions before decoding: {err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn epoch_from_civil_rejects_impossible_dates() {
+        assert!(epoch_from_civil(2024, 2, 31, 0, 0, 0).is_none());
+        assert!(epoch_from_civil(2023, 2, 29, 0, 0, 0).is_none());
+        assert!(epoch_from_civil(2024, 2, 29, 0, 0, 0).is_some());
+        assert!(epoch_from_civil(2024, 4, 31, 0, 0, 0).is_none());
+    }
+
 }
