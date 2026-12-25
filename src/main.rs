@@ -8439,11 +8439,11 @@ impl App {
                 let mut open = true;
                 let mut close = false;
                 egui::Window::new("Connect to Server")
-                    .collapsible(false).resizable(false).movable(true)
-                    .default_pos(ctx.screen_rect().center() - egui::vec2(210.0, 150.0))
+                    .collapsible(false).resizable(false).movable(true).auto_sized()
+                    .default_pos(ctx.screen_rect().center() - egui::vec2(210.0, 85.0))
                     .open(&mut open)
                     .show(ctx, |ui| {
-                        ui.set_min_width(380.0);
+                        ui.set_width(380.0);
                         ui.label(egui::RichText::new("Server address").color(pal.muted).size(12.5));
                         let edit_id = egui::Id::new("connect_edit");
                         let resp = ui.add_sized([380.0, 34.0],
