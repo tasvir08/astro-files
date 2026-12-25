@@ -39,11 +39,11 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 // allocates the panel's full height plus a little extra (the old toolbar
 // row + progress bar) grows the panel every frame until it eats the
 // sidebar and file list. That was the 2.1.0 copy-paste layout collapse.
-const TAB_BAR_H: f32 = 42.0;
-const TOOLBAR_H: f32 = 56.0;
-const TOOLBAR_ROW_H: f32 = 40.0;
-const STATUS_BAR_H: f32 = 30.0;
-const SIDEBAR_W: f32 = 236.0;
+const TAB_BAR_H: f32 = 38.0;
+const TOOLBAR_H: f32 = 50.0;
+const TOOLBAR_ROW_H: f32 = 36.0;
+const STATUS_BAR_H: f32 = 28.0;
+const SIDEBAR_W: f32 = 220.0;
 
 /// Top/bottom chrome panel with a pinned height. exact_height also clamps
 /// any corrupted persisted panel state back to size on the next launch.
@@ -85,24 +85,24 @@ fn rgb(r: u8, g: u8, b: u8) -> egui::Color32 {
 
 fn palette(dark: bool) -> Pal {
     if dark {
-        // v2.1 redesign: layered deep-space slate (not flat black, not purple),
-        // teal-mint accent, clearly separated sidebar / panel / surface levels.
+        // v2.4 ui_ux_mastery tokens: deep-space blue-grey neutrals,
+        // one starlight-blue accent, no purple, no green-everywhere.
         Pal {
-            bg: rgb(0x0a, 0x0f, 0x16),
-            panel: rgb(0x13, 0x1a, 0x24),
-            sidebar: rgb(0x0e, 0x15, 0x20),
-            surface: rgb(0x1b, 0x26, 0x34),
-            surface2: rgb(0x24, 0x33, 0x44),
-            border: rgb(0x2c, 0x3d, 0x50),
-            text: rgb(0xf2, 0xf6, 0xfa),
-            muted: rgb(0xa8, 0xb8, 0xc6),
-            faint: rgb(0x74, 0x86, 0x99),
-            accent: rgb(0x2d, 0xd4, 0xa7),
-            accent_soft: rgb(0x8f, 0xe8, 0xc8),
-            on_accent: rgb(0x04, 0x1f, 0x18),
-            hover: rgb(0x20, 0x2e, 0x40),
-            selected: rgb(0x14, 0x3d, 0x36),
-            danger: rgb(0xff, 0x8a, 0x80),
+            bg: rgb(0x10, 0x14, 0x18),
+            panel: rgb(0x15, 0x1a, 0x20),
+            sidebar: rgb(0x13, 0x18, 0x1f),
+            surface: rgb(0x18, 0x1e, 0x25),
+            surface2: rgb(0x1e, 0x25, 0x2e),
+            border: rgb(0x2a, 0x33, 0x3d),
+            text: rgb(0xe7, 0xec, 0xf2),
+            muted: rgb(0xaa, 0xb4, 0xc0),
+            faint: rgb(0x87, 0x91, 0x9d),
+            accent: rgb(0x6c, 0xb2, 0xe4),
+            accent_soft: rgb(0x9d, 0xc8, 0xec),
+            on_accent: rgb(0x0b, 0x1a, 0x26),
+            hover: rgb(0x24, 0x2d, 0x37),
+            selected: rgb(0x1d, 0x34, 0x48),
+            danger: rgb(0xe0, 0x8a, 0x80),
         }
     } else {
         Pal {
@@ -146,35 +146,35 @@ fn apply_theme(ctx: &egui::Context, dark: bool) {
     visuals.widgets.inactive.bg_fill = p.surface;
     visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, p.border);
     visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, p.text);
-    visuals.widgets.inactive.rounding = egui::Rounding::same(10.0);
+    visuals.widgets.inactive.rounding = egui::Rounding::same(6.0);
     visuals.widgets.hovered.bg_fill = p.hover;
     visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, p.border);
     visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, p.text);
-    visuals.widgets.hovered.rounding = egui::Rounding::same(10.0);
+    visuals.widgets.hovered.rounding = egui::Rounding::same(6.0);
     visuals.widgets.hovered.expansion = 0.0;
     visuals.widgets.active.bg_fill = p.selected;
     visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0_f32, p.accent);
     visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, p.text);
-    visuals.widgets.active.rounding = egui::Rounding::same(10.0);
+    visuals.widgets.active.rounding = egui::Rounding::same(6.0);
     visuals.widgets.active.expansion = 0.0;
     visuals.widgets.open.bg_fill = p.surface;
-    visuals.widgets.open.rounding = egui::Rounding::same(10.0);
-    visuals.window_rounding = egui::Rounding::same(16.0);
-    visuals.menu_rounding = egui::Rounding::same(14.0);
+    visuals.widgets.open.rounding = egui::Rounding::same(6.0);
+    visuals.window_rounding = egui::Rounding::same(12.0);
+    visuals.menu_rounding = egui::Rounding::same(8.0);
     visuals.window_stroke = egui::Stroke::new(1.0_f32, p.border);
     ctx.set_visuals(visuals);
 
     let mut style = (*ctx.style()).clone();
-    style.spacing.item_spacing = egui::vec2(8.0, 7.0);
+    style.spacing.item_spacing = egui::vec2(8.0, 6.0);
     style.spacing.button_padding = egui::vec2(11.0, 7.0);
     style.spacing.menu_margin = egui::Margin::same(8.0);
     style.spacing.window_margin = egui::Margin::same(14.0);
-    style.animation_time = 0.12;
+    style.animation_time = 0.15;
     use egui::{FontFamily, FontId, TextStyle};
     style.text_styles = [
-        (TextStyle::Heading, FontId::new(22.0, FontFamily::Proportional)),
-        (TextStyle::Body, FontId::new(14.5, FontFamily::Proportional)),
-        (TextStyle::Button, FontId::new(14.0, FontFamily::Proportional)),
+        (TextStyle::Heading, FontId::new(18.0, FontFamily::Proportional)),
+        (TextStyle::Body, FontId::new(13.5, FontFamily::Proportional)),
+        (TextStyle::Button, FontId::new(13.0, FontFamily::Proportional)),
         (TextStyle::Small, FontId::new(11.5, FontFamily::Proportional)),
         (TextStyle::Monospace, FontId::new(12.5, FontFamily::Monospace)),
     ]
@@ -339,7 +339,7 @@ impl Cat {
     }
     fn color(self) -> egui::Color32 {
         match self {
-            Cat::Folder => rgb(0x3f, 0xb9, 0x6b),
+            Cat::Folder => rgb(0xd9, 0xa4, 0x41),
             Cat::Image => rgb(0x3d, 0x9d, 0xb8),
             Cat::Audio => rgb(0xe0, 0x6b, 0xa8),
             Cat::Video => rgb(0xe0, 0x5a, 0x4e),
@@ -3310,7 +3310,7 @@ impl App {
             "Copying / moving…".to_string()
         };
         egui::Area::new(egui::Id::new("op_progress_popup"))
-            .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-18.0, -46.0))
+            .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-16.0, -44.0 + 14.0 * (1.0 - ctx.animate_bool_with_time_and_easing(egui::Id::new("op_popup_in"), true, 0.22, egui::emath::easing::cubic_out))))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 egui::Frame::none()
@@ -4578,10 +4578,7 @@ impl eframe::App for App {
                             ui.label(egui::RichText::new(format!("⎇ {}", git.branch)).size(12.0).color(pal.accent_soft));
                         }
                     }
-                    if self.index_count > 0 {
-                        ui.label(egui::RichText::new(format!("index {} files", self.index_count)).size(11.5).color(pal.faint));
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         egui::Frame::none()
                             .fill(pal.surface)
                             .rounding(egui::Rounding::same(999.0))
@@ -4963,7 +4960,7 @@ impl App {
             ui.label(egui::RichText::new("Loading…").color(pal.muted));
             return;
         }
-        let row_h = if self.settings.compact { 36.0 } else { 50.0 };
+        let row_h = if self.settings.compact { 32.0 } else { 40.0 };
         let total = self.pane2.entries.len();
         let entries = self.pane2.entries.clone();
         let mut clicked: Option<(usize, bool)> = None; // (index, double)
@@ -5653,7 +5650,7 @@ impl App {
             });
             ui.separator();
 
-            let row_h = if compact { 36.0 } else { 50.0 };
+            let row_h = if compact { 32.0 } else { 40.0 };
             let total = self.display.len();
             let mut scroll = egui::ScrollArea::vertical()
                 .id_salt("list")
@@ -5713,7 +5710,9 @@ impl App {
                         egui::emath::easing::cubic_out,
                     );
                     if is_sel {
-                        ui.painter().rect_filled(rect, 12.0, pal.selected);
+                        ui.painter().rect_filled(rect, 8.0, pal.selected);
+                        let edge = egui::Rect::from_min_size(rect.min, egui::vec2(3.0, rect.height()));
+                        ui.painter().rect_filled(edge, 1.5, pal.accent);
                         ui.painter().rect_stroke(
                             rect,
                             12.0,
@@ -5745,7 +5744,7 @@ impl App {
                         pal.text
                     };
                     let meta_color = if dimmed { pal.faint } else { pal.muted };
-                    let badge_size = if compact { 26.0 } else { 36.0 };
+                    let badge_size = if compact { 22.0 } else { 28.0 };
                     let badge = egui::Rect::from_min_size(
                         egui::pos2(
                             rect.left() + 8.0,
