@@ -4474,7 +4474,7 @@ impl App {
                         ui.horizontal(|ui| {
                             ui.spinner();
                             ui.label(egui::RichText::new(title).size(15.0).strong().color(pal.text));
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                                 let pct = if unknown_total { "…".to_string() }
                                     else { format!("{:.0}%", frac * 100.0) };
                                 ui.label(egui::RichText::new(pct).size(15.0).strong().color(pal.accent));
