@@ -184,7 +184,10 @@ pub fn start_indexer(shared: SharedIndex, on_ready: impl Fn(usize, f64) + Send +
 mod tests {
     use super::*;
     fn fixture() -> (PathBuf, Index) {
-        let base = std::env::temp_dir().join(format!("astro-idx-{}", std::process::id()));
+        // Unique per call: parallel tests must not share/remove the dir.
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let base = std::env::temp_dir().join(format!("astro-idx-{}-{n}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(base.join("docs")).unwrap();
         fs::create_dir_all(base.join(".cache/junk")).unwrap();
