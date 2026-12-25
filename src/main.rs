@@ -3946,6 +3946,30 @@ fn chevron_button(
 /// Small painted toolbar icon (32x34), traditional file-manager style.
 /// kind: 0 new folder, 1 new file, 2 paste, 3 terminal, 4 hidden/eye,
 /// 5 preview pane, 6 list view, 7 grid view, 8 edit path.
+
+/// Grid cell geometry. Compact must shrink EVERYTHING together
+/// (cell, badge/thumbnail, name, size) and keep all of it inside
+/// the cell — previously compact only shrank the cell, so the
+/// 56px badge stayed, names overflowed sideways and the size
+/// text was painted on/outside the cell's bottom edge.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct GridMetrics {
+    cell_w: f32, cell_h: f32, badge: f32, thumb_h: f32,
+    icon_cy: f32, name_y: f32, size_y: f32,
+    name_chars: usize, name_font: f32, size_font: f32, radius: f32,
+}
+fn grid_metrics(compact: bool) -> GridMetrics {
+    if compact {
+        GridMetrics { cell_w: 96.0, cell_h: 88.0, badge: 40.0, thumb_h: 44.0,
+            icon_cy: 28.0, name_y: 59.0, size_y: 74.0,
+            name_chars: 13, name_font: 11.5, size_font: 10.5, radius: 10.0 }
+    } else {
+        GridMetrics { cell_w: 136.0, cell_h: 124.0, badge: 56.0, thumb_h: 62.0,
+            icon_cy: 40.0, name_y: 82.0, size_y: 100.0,
+            name_chars: 18, name_font: 12.5, size_font: 11.0, radius: 12.0 }
+    }
+}
+
 fn toolbar_icon(
     ui: &mut egui::Ui,
     pal: &Pal,
@@ -4031,6 +4055,19 @@ fn toolbar_icon(
                     pt.rect_stroke(egui::Rect::from_min_size(egui::pos2(c.x + dx, c.y + dy), egui::vec2(6.5, 6.5)), 1.5, st);
                 }
             }
+        }
+        9 => { // refresh: arc + arrowhead, drawn like the rest
+            let r = 7.0;
+            let mut prev = egui::pos2(c.x + r * (-0.4f32).cos(), c.y + r * (-0.4f32).sin());
+            for i in 1..=14 {
+                let a = -0.4 + (i as f32 / 14.0) * 5.2;
+                let q = egui::pos2(c.x + r * a.cos(), c.y + r * a.sin());
+                pt.line_segment([prev, q], st);
+                prev = q;
+            }
+            let tip = egui::pos2(c.x + r * (-0.4f32).cos(), c.y + r * (-0.4f32).sin());
+            pt.line_segment([tip, egui::pos2(tip.x - 5.0, tip.y - 1.0)], st);
+            pt.line_segment([tip, egui::pos2(tip.x - 1.0, tip.y + 5.0)], st);
         }
         _ => { // pencil
             pt.line_segment([egui::pos2(c.x - 6.0, c.y + 6.0), egui::pos2(c.x + 4.0, c.y - 4.0)], egui::Stroke::new(2.2_f32, col));
@@ -4296,7 +4333,7 @@ impl eframe::App for App {
                     {
                         acts.borrow_mut().push(Act::Up);
                     }
-                    if icon_button(ui, &pal, "⟳", "Refresh", true).clicked() {
+                    if toolbar_icon(ui, &pal, 9, "Refresh", true, false).clicked() {
                         acts.borrow_mut().push(Act::Refresh);
                     }
                     ui.add_space(6.0);
@@ -4304,15 +4341,15 @@ impl eframe::App for App {
                     // Address bar: ONE fixed 34px rect; breadcrumb and text
                     // edit swap inside it, pencil inside the right edge.
                     // No layout shift, text vertically centred.
-                    let reserved = 548.0;
+                    let reserved = 482.0;
                     let crumb_w = (ui.available_width() - reserved).max(180.0);
                     {
-                        let (bar_rect, _) = ui.allocate_exact_size(egui::vec2(crumb_w, 40.0), egui::Sense::hover());
+                        let (bar_rect, _) = ui.allocate_exact_size(egui::vec2(crumb_w, 34.0), egui::Sense::hover());
                         ui.painter().rect_filled(bar_rect, egui::Rounding::same(13.0), pal.surface);
                         ui.painter().rect_stroke(bar_rect, egui::Rounding::same(13.0), egui::Stroke::new(1.0_f32, pal.border));
                         let inner = bar_rect.shrink2(egui::vec2(6.0, 2.0));
                         let pencil_rect = egui::Rect::from_min_size(
-                            egui::pos2(bar_rect.right() - 34.0, bar_rect.top() + 1.0),
+                            egui::pos2(bar_rect.right() - 33.0, bar_rect.top() + 1.0),
                             egui::vec2(32.0, 32.0),
                         );
                         let content_rect = egui::Rect::from_min_max(inner.min, egui::pos2(pencil_rect.left() - 2.0, inner.bottom()));
@@ -4323,7 +4360,7 @@ impl eframe::App for App {
                                 egui::TextEdit::singleline(&mut self.path_text)
                                     .id(egui::Id::new("path_edit"))
                                     .frame(false)
-                                    .hint_text("Type a path, Enter to go (supports ~)")
+                                    .hint_text("Type a path")
                                     .vertical_align(egui::Align::Center),
                             );
                             if self.focus_path {
@@ -4418,8 +4455,9 @@ impl eframe::App for App {
                     }
 
                     // Search / filter (one clean field)
+                    let search_w = if self.searching { 168.0 } else { 200.0 };
                     let fres = ui.add_sized(
-                        [200.0, 34.0],
+                        [search_w, 34.0],
                         egui::TextEdit::singleline(&mut self.filter_text)
                             .id(egui::Id::new("filter_edit"))
                             .hint_text("Search")
@@ -4446,7 +4484,7 @@ impl eframe::App for App {
                     }
                     if self.searching
                         && ui
-                            .button("×")
+                            .add_sized([28.0, 34.0], egui::Button::new("×"))
                             .on_hover_text("Stop search")
                             .clicked()
                     {
@@ -4471,11 +4509,6 @@ impl eframe::App for App {
                     if toolbar_icon(ui, &pal, 3, "Open terminal here", true, false).clicked() {
                         acts.borrow_mut().push(Act::Terminal);
                     }
-                    if toolbar_icon(ui, &pal, 4, "Show hidden files", true, self.settings.hidden).clicked() {
-                        self.settings.hidden = !self.settings.hidden;
-                        save_settings(&self.settings);
-                        self.refilter();
-                    }
                     ui.separator();
                     if toolbar_icon(ui, &pal, 6, "List view", true, !self.settings.grid).clicked()
                         && self.settings.grid
@@ -4489,12 +4522,7 @@ impl eframe::App for App {
                         self.settings.grid = true;
                         save_settings(&self.settings);
                     }
-                    if toolbar_icon(ui, &pal, 5, "Preview pane", true, self.settings.preview).clicked() {
-                        self.settings.preview = !self.settings.preview;
-                        save_settings(&self.settings);
-                        self.update_preview();
-                    }
-                    ui.spacing_mut().button_padding = egui::vec2(7.0, 7.0);
+                    ui.spacing_mut().button_padding = egui::vec2(8.0, 8.5);
                     ui.menu_button(egui::RichText::new("⚙").size(15.0), |ui| {
                         ui.set_min_width(252.0);
                         ui.spacing_mut().item_spacing = egui::vec2(4.0, 2.0);
@@ -4511,7 +4539,7 @@ impl eframe::App for App {
                         section(ui, "APPEARANCE");
                         if toggle(ui, self.settings.dark, "Dark theme") { self.settings.dark = !self.settings.dark; changed = true; }
                         if toggle(ui, !self.settings.dark, "Light theme") { self.settings.dark = false; changed = true; }
-                        if toggle(ui, self.settings.compact, "Compact rows") { self.settings.compact = !self.settings.compact; changed = true; }
+                        if toggle(ui, self.settings.compact, "Compact") { self.settings.compact = !self.settings.compact; changed = true; }
                         section(ui, "VIEW");
                         if toggle(ui, self.settings.hidden, "Hidden files") { self.settings.hidden = !self.settings.hidden; changed = true; self.refilter(); }
                         if toggle(ui, self.settings.folders_first, "Folders first") { self.settings.folders_first = !self.settings.folders_first; changed = true; self.resort_and_refilter(); }
@@ -5927,8 +5955,8 @@ impl App {
             });
         } else {
             // ---- Grid view --------------------------------------------------
-            let cell_w = if compact { 116.0 } else { 136.0 };
-            let cell_h = if compact { 104.0 } else { 124.0 };
+            let gm = grid_metrics(compact);
+            let (cell_w, cell_h) = (gm.cell_w, gm.cell_h);
             let cols = ((avail_w / cell_w) as usize).max(1);
             let total_rows = self.display.len().div_ceil(cols);
             let mut scroll = egui::ScrollArea::vertical()
@@ -5963,10 +5991,10 @@ impl App {
                             } else {
                                 pal.surface
                             };
-                            ui.painter().rect_filled(rect, 12.0, fill);
+                            ui.painter().rect_filled(rect, gm.radius, fill);
                             ui.painter().rect_stroke(
                                 rect,
-                                12.0,
+                                gm.radius,
                                 egui::Stroke::new(
                                     if is_sel || drop_hover { 1.5_f32 } else { 1.0_f32 },
                                     if is_sel || drop_hover {
@@ -5991,11 +6019,11 @@ impl App {
                             };
                             if let Some(tex) = thumb_tex {
                                 let size = tex.size_vec2();
-                                let max = egui::vec2(rect.width() - 16.0, 62.0);
+                                let max = egui::vec2(rect.width() - 16.0, gm.thumb_h);
                                 let scale = (max.x / size.x).min(max.y / size.y);
                                 let disp = size * scale;
                                 let img_rect = egui::Rect::from_center_size(
-                                    egui::pos2(rect.center().x, rect.top() + 40.0),
+                                    egui::pos2(rect.center().x, rect.top() + gm.icon_cy),
                                     disp,
                                 );
                                 egui::Image::new(&tex)
@@ -6004,28 +6032,28 @@ impl App {
                                     .paint_at(ui, img_rect);
                             } else {
                                 let badge = egui::Rect::from_center_size(
-                                    egui::pos2(rect.center().x, rect.top() + 40.0),
-                                    egui::vec2(56.0, 56.0),
+                                    egui::pos2(rect.center().x, rect.top() + gm.icon_cy),
+                                    egui::vec2(gm.badge, gm.badge),
                                 );
                                 draw_badge(ui.painter(), badge, e.cat, self.settings.dark);
                             }
                             let painter = ui.painter();
                             painter.text(
-                                egui::pos2(rect.center().x, rect.top() + 82.0),
+                                egui::pos2(rect.center().x, rect.top() + gm.name_y),
                                 egui::Align2::CENTER_CENTER,
-                                truncate_to(&e.name, 17),
-                                egui::FontId::proportional(12.5),
+                                truncate_to(&e.name, gm.name_chars),
+                                egui::FontId::proportional(gm.name_font),
                                 if e.hidden { pal.faint } else { pal.text },
                             );
                             painter.text(
-                                egui::pos2(rect.center().x, rect.top() + 100.0),
+                                egui::pos2(rect.center().x, rect.top() + gm.size_y),
                                 egui::Align2::CENTER_CENTER,
                                 if e.is_dir {
                                     "Folder".to_string()
                                 } else {
                                     e.size_text.clone()
                                 },
-                                egui::FontId::proportional(11.0),
+                                egui::FontId::proportional(gm.size_font),
                                 pal.faint,
                             );
                             let drag_paths = if is_sel {
@@ -7091,6 +7119,24 @@ fn main() -> eframe::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grid_compact_shrinks_everything_inside_cell() {
+        for compact in [false, true] {
+            let m = grid_metrics(compact);
+            let inner_h = m.cell_h - 6.0;
+            let inner_w = m.cell_w - 6.0;
+            assert!(m.icon_cy - m.badge / 2.0 >= 2.0, "{m:?}");
+            assert!(m.icon_cy + m.badge / 2.0 < m.name_y - 4.0, "{m:?}");
+            assert!(m.thumb_h <= m.badge + 6.0, "{m:?}");
+            assert!(m.size_y + m.size_font / 2.0 <= inner_h - 2.0, "{m:?}");
+            assert!(m.name_y + m.name_font / 2.0 < m.size_y - 2.0, "{m:?}");
+            assert!((m.name_chars as f32) * m.name_font * 0.52 <= inner_w - 4.0, "{m:?}");
+        }
+        let (c, n) = (grid_metrics(true), grid_metrics(false));
+        assert!(c.cell_w < n.cell_w && c.cell_h < n.cell_h);
+        assert!(c.badge < n.badge && c.name_font < n.name_font && c.size_font < n.size_font);
+    }
 
     #[test]
     fn tab_width_equal_and_capped() {
