@@ -6409,10 +6409,22 @@ impl App {
                                     );
                                 }
                             }
+                            // While searching, show where the result
+                            // lives instead of its size.
+                            let sub_text: String = if self.searching {
+                                e.path.parent()
+                                    .and_then(|p| p.file_name())
+                                    .map(|n| truncate_to(&n.to_string_lossy(), 18))
+                                    .unwrap_or_default()
+                            } else if e.is_dir {
+                                "Folder".to_string()
+                            } else {
+                                e.size_text.clone()
+                            };
                             painter.text(
                                 egui::pos2(rect.center().x, rect.top() + gm.size_y),
                                 egui::Align2::CENTER_CENTER,
-                                if e.is_dir { "Folder" } else { e.size_text.as_str() },
+                                &sub_text,
                                 egui::FontId::proportional(gm.size_font),
                                 pal.faint,
                             );
