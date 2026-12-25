@@ -7399,6 +7399,7 @@ impl App {
                             ("Ctrl+F", "Instant search (home index) · Enter = search now"),
                             ("Ctrl+T / Ctrl+W", "New tab / close tab"),
                             ("Ctrl+Tab", "Next tab"),
+                            ("Ctrl+Shift+T", "Reopen closed tab"),
                             ("Ctrl+P", "Command palette"),
                             ("Ctrl+Shift+V", "Toggle preview pane"),
                             ("Space", "Quick Look (←/→ to browse)"),
