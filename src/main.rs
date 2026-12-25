@@ -3045,6 +3045,7 @@ impl App {
     fn restore_session(&mut self) {
         if self.screenshot.is_some() { return; }
         if let Some((tabs, pinned, active, dual, pane2)) = extras::load_session() {
+            if tabs.is_empty() { return; }
             self.tabs = tabs.iter().map(|p| Tab { cwd: p.clone(), back: Vec::new(), forward: Vec::new() }).collect();
             self.pinned = pinned;
             self.active_tab = active.min(self.tabs.len() - 1);
