@@ -1,4 +1,4 @@
-# Astro Files 1.2.0
+# Astro Files 2.0.0
 
 An extremely fast, clean alternative file manager for Linux Mint.
 Native Rust desktop app (egui) — not a web page, no Electron, one small binary.
@@ -9,13 +9,12 @@ with a subtle deep-space dark theme (dark charcoal/navy-black, mint-green
 accent, faint stars in the sidebar only) and a clean light theme if you prefer.
 Small icon toolbar with tooltips — no big labeled buttons, no clutter text.
 
-![Astro Files list view](screenshot-astro.png)
-![Astro Files grid view](screenshot-astro.png)
+![Astro Files 2.0](screenshot-astro-v2.png)
 
 ## Install on Mint (easiest)
 
-1. Download `astro-files_1.2.0_amd64.deb`
-2. Double-click it and click **Install** (or: `sudo apt install ./astro-files_1.2.0_amd64.deb`)
+1. Download `astro-files_2.0.0_amd64.deb`
+2. Double-click it and click **Install** (or: `sudo apt install ./astro-files_2.0.0_amd64.deb`)
 3. Open **Astro Files** from your application menu.
 
 Alternative (no sudo): unzip `astro-files.zip`, then run `./install.sh`.
@@ -28,6 +27,34 @@ If needed: `sudo apt install libxkbcommon-x11-0 libxcb-xkb1 libgl1 libx11-6`
 The binary was built on Ubuntu 24.04, so it runs on current/newest Mint
 releases (glibc 2.39+). On much older Mint versions, build from source:
 install Rust from https://rustup.rs, then `cargo build --release`.
+
+## What's new in 2.0.0
+
+- **Fast copy engine** — parallel small-file copying, reflink
+  (`FICLONE`/`copy_file_range`) for large files where the filesystem
+  supports it, progress with speed/ETA, pause/cancel, and instant
+  same-filesystem cut/paste (rename). Overwrite offers
+  Replace / Skip / Keep both.
+- **Extremely fast search** — a background name index of your home folder
+  (cached in `~/.cache/astro-files/`, refreshed incrementally) answers
+  as-you-type with parent paths and "open containing folder"; recursive
+  search remains as fallback.
+- **Archives as folders** — browse inside ZIP and tar/tar.gz, extract all
+  or open a single file; create ZIP from a selection. Path-traversal
+  entries are rejected.
+- **Dual pane** (F3), **bulk rename** with pattern preview
+  (`{name}-{n:03}`), **redo** (Ctrl+Y / Ctrl+Shift+Z), **Space Quick Look**
+  overlay, **command palette** (Ctrl+P), **grouping** by type/date,
+  **colour tags**, **pinned tabs + saved session**, **Git status dots**
+  in repositories, **folder sizes on demand + disk-usage view**,
+  **Trash restore**, **GTK bookmarks and mounts** in the sidebar,
+  **default-file-manager toggle**, and a **built-in speed test**
+  (`--benchmark`: 20k scan + 10k small-file copy + search index/query).
+- **WebP thumbnails/preview** added (PNG/JPEG/GIF/BMP/WebP).
+- **Cleaner, smoother UI** — refined spacing/typography and hover/selected
+  states, aligned address bar, small icon toolbar, dark charcoal/navy
+  (not purple) with subtle stars, no clutter text.
+- Undo now also covers Trash (restores the items) and bulk rename.
 
 ## What's new in 1.2.0
 
@@ -125,7 +152,7 @@ install Rust from https://rustup.rs, then `cargo build --release`.
 astro-files [OPTIONS] [PATH]
   -h, --help            Show help
   -V, --version         Show version
-  --benchmark <DIR>     Scan DIR once, print item count and scan time
+  --benchmark [DIR]     Speed test: 20k scan + 10k copy + search (plus scan DIR)
   --grid                Start in grid view
   --light               Start with the light theme
   --compact             Start with compact rows
@@ -138,16 +165,17 @@ Benchmark example (20,100 files, shuffled names, warm cache):
 
 ## Limitations (honest list)
 
-- Thumbnails/preview images: PNG, JPEG, GIF, BMP only (no WebP/SVG/PDF/video
+- Thumbnails/preview images: PNG, JPEG, GIF, BMP, WebP (no SVG/PDF/video
   decoding). Text preview shows the first part of text-like files.
-- Folder sizes are not calculated recursively (keeps browsing instant);
-  properties show item counts for folders.
-- Search matches file/folder names only, not file contents.
-- Restoring from Trash is easiest in Nemo; Astro can browse Trash and
-  delete permanently from it.
+- Folder sizes are calculated on demand, not for every row (keeps
+  browsing instant).
+- Search matches file/folder names only, not file contents. The home
+  index skips caches and a few heavy folders.
+- Archives: ZIP and tar/tar.gz browsing/extract; no 7z/RAR/ISO yet, and
+  archives are not editable in place.
 - Copy/paste interop with Nemo needs `xclip` (X11) or `wl-copy` (Wayland);
   without them, copy/paste still works inside Astro.
-- Undo covers rename/move/create, not trash or permanent delete.
+- Undo covers rename/move/create/bulk-rename/trash, not permanent delete.
 
 ## Build from source
 
@@ -157,4 +185,7 @@ cargo build --release
 cargo test
 ```
 
-Source: `src/main.rs` (single file), icon in `assets/`.
+Source: `src/main.rs` (UI) + `src/engine.rs` (copy engine) +
+`src/search_index.rs` (fast search) + `src/archive.rs` (archives) +
+`src/extras.rs` (bulk rename, Git, tags, session, Trash, bookmarks).
+Icon in `assets/`. Every file needed to build and run is in this repo.
