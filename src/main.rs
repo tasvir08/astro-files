@@ -8439,7 +8439,7 @@ impl App {
                 let mut open = true;
                 let mut close = false;
                 egui::Window::new("Connect to Server")
-                    .collapsible(false).resizable(false).movable(true).auto_sized()
+                    .collapsible(false).resizable(false).movable(true).auto_sized().max_height(175.0).min_height(175.0)
                     .default_pos(ctx.screen_rect().center() - egui::vec2(210.0, 85.0))
                     .open(&mut open)
                     .show(ctx, |ui| {
