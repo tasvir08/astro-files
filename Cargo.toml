@@ -1,6 +1,6 @@
 [package]
 name = "astro-files"
-version = "2.4.0"
+version = "2.4.1"
 edition = "2021"
 description = "Astro Files - an extremely fast, clean alternative file manager for Linux Mint"
 license = "MIT"
@@ -17,6 +17,7 @@ tar = "0.4"
 flate2 = "1.1"
 sha2 = "0.10"
 md-5 = "0.10"
+x11rb = "0.13"
 
 [profile.release]
 opt-level = 3

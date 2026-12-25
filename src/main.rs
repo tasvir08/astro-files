@@ -10,6 +10,7 @@
 //! with progress, and a much faster sort (precomputed lowercase names).
 
 mod archive;
+mod clipboard_x11;
 mod content_search;
 mod media2;
 mod verify;
@@ -936,92 +937,96 @@ fn copy_text_to_system_clipboard(text: &str) {
 
 /// Publish copy/cut to the system clipboard in the GNOME/Nemo format so
 /// files can be pasted into Nemo and other GTK file managers.
-fn publish_files_to_system_clipboard(paths: &[PathBuf], cut: bool) {
-    let mut payload = String::from(if cut { "cut\n" } else { "copy\n" });
+fn publish_files_to_system_clipboard(paths: &[PathBuf], cut: bool) -> bool {
+    let mut gnome = String::from(if cut { "cut\n" } else { "copy\n" });
+    let mut uri_list = String::new();
+    let mut text = String::new();
     for p in paths {
-        payload.push_str("file://");
-        payload.push_str(&percent_encode_path(p));
-        payload.push('\n');
+        gnome.push_str("file://");
+        gnome.push_str(&percent_encode_path(p));
+        gnome.push('\n');
+        uri_list.push_str("file://");
+        uri_list.push_str(&percent_encode_path(p));
+        uri_list.push_str("\r\n");
+        text.push_str(&p.display().to_string());
+        text.push('\n');
     }
-    // wl-copy / xclip keep owning the selection while they run: spawn
-    // detached and do not wait.
+    // Native X11 owner serving gnome + uri-list + text from one owner.
+    // The text target is essential: egui-winit only delivers Ctrl+V
+    // (Event::Paste) when the clipboard holds non-empty text.
+    if clipboard_x11::publish(clipboard_x11::Payloads { gnome: gnome.clone(), uri_list, text }) {
+        return true;
+    }
+    // Fallback (Wayland / no X11): wl-copy / xclip, gnome format only.
+    // Caller then also copy_text()s so Ctrl+V still reaches the app.
     let attempts: [(&str, &[&str]); 2] = [
         ("wl-copy", &["--type", "x-special/gnome-copied-files"]),
-        (
-            "xclip",
-            &[
-                "-selection",
-                "clipboard",
-                "-t",
-                "x-special/gnome-copied-files",
-            ],
-        ),
+        ("xclip", &["-selection", "clipboard", "-t", "x-special/gnome-copied-files"]),
     ];
     for (prog, args) in attempts {
-        if let Ok(mut child) = Command::new(prog)
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
+        if let Ok(mut child) = Command::new(prog).args(args)
+            .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
         {
             if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(payload.as_bytes());
+                let _ = stdin.write_all(gnome.as_bytes());
             }
-            // Give the helper a moment to claim the selection, then detach.
             std::thread::sleep(Duration::from_millis(30));
             if child.try_wait().ok().flatten().is_none() {
-                return; // still running = owns the clipboard
+                return false; // gnome only, no text target
             }
         }
     }
+    false
 }
 
 /// Read files published by another file manager (Nemo etc.), if any.
 /// Returns (paths, is_cut). Best-effort, with a hard timeout.
 fn read_files_from_system_clipboard() -> Option<(Vec<PathBuf>, bool)> {
+    // Native X11 read first (no xclip needed on Mint).
+    for target in ["x-special/gnome-copied-files", "text/uri-list"] {
+        if let Some(text) = clipboard_x11::read(target) {
+            if let Some(v) = parse_copied_files(&text) {
+                return Some(v);
+            }
+        }
+    }
     let attempts: [(&str, &[&str]); 2] = [
         ("wl-paste", &["--type", "x-special/gnome-copied-files"]),
-        (
-            "xclip",
-            &[
-                "-selection",
-                "clipboard",
-                "-t",
-                "x-special/gnome-copied-files",
-                "-o",
-            ],
-        ),
+        ("xclip", &["-selection", "clipboard", "-t", "x-special/gnome-copied-files", "-o"]),
     ];
     for (prog, args) in attempts {
-        let out = Command::new("timeout")
-            .arg("1")
-            .arg(prog)
-            .args(args)
-            .stderr(Stdio::null())
-            .output();
+        let out = Command::new("timeout").arg("1").arg(prog).args(args)
+            .stderr(Stdio::null()).output();
         if let Ok(out) = out {
-            if !out.status.success() {
-                continue;
-            }
-            let text = String::from_utf8_lossy(&out.stdout);
-            let mut lines = text.lines();
-            let cut = match lines.next() {
-                Some("cut") => true,
-                Some("copy") => false,
-                _ => continue,
-            };
-            let paths: Vec<PathBuf> = lines
-                .filter_map(|l| l.strip_prefix("file://"))
-                .map(|l| PathBuf::from(percent_decode(l.trim())))
-                .filter(|p| p.exists())
-                .collect();
-            if !paths.is_empty() {
-                return Some((paths, cut));
+            if out.status.success() {
+                if let Some(v) = parse_copied_files(&String::from_utf8_lossy(&out.stdout)) {
+                    return Some(v);
+                }
             }
         }
     }
     None
+}
+
+/// Parse gnome-copied-files ("copy\nfile://…") or text/uri-list.
+fn parse_copied_files(text: &str) -> Option<(Vec<PathBuf>, bool)> {
+    let mut lines = text.lines();
+    let first = lines.next()?;
+    let (cut, first_is_uri) = match first.trim() {
+        "cut" => (true, false),
+        "copy" => (false, false),
+        l if l.starts_with("file://") => (false, true),
+        _ => return None,
+    };
+    let mut paths: Vec<PathBuf> = Vec::new();
+    if first_is_uri {
+        paths.push(PathBuf::from(percent_decode(first.trim().strip_prefix("file://")?)));
+    }
+    paths.extend(lines
+        .filter_map(|l| l.trim().strip_prefix("file://"))
+        .map(|l| PathBuf::from(percent_decode(l.trim()))));
+    paths.retain(|p| p.exists());
+    if paths.is_empty() { None } else { Some((paths, cut)) }
 }
 
 /// Decode + downscale an image for thumbnail/preview. Runs on worker
@@ -2246,7 +2251,7 @@ impl App {
         }
     }
 
-    fn do_copy_cut(&mut self, cut: bool) {
+    fn do_copy_cut(&mut self, cut: bool, ctx: &egui::Context) {
         if self.in_archive() && self.active_pane == 0 {
             self.toast("Archive is read-only — use Extract", ToastKind::Info);
             return;
@@ -2263,7 +2268,13 @@ impl App {
             ),
             ToastKind::Info,
         );
-        publish_files_to_system_clipboard(&paths, cut);
+        let served_text = publish_files_to_system_clipboard(&paths, cut);
+        if !served_text {
+            // Ensure the clipboard holds text so egui-winit delivers
+            // Ctrl+V as Event::Paste (it swallows the key otherwise).
+            let text = paths.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("\n");
+            ctx.copy_text(text);
+        }
         self.clipboard = Some((paths, cut));
     }
 
@@ -2377,6 +2388,16 @@ impl App {
             errs.retain(|e| e != "cancelled");
             // Verify copy (not move: sources gone) byte-for-byte via hash.
             if !cut && !cancelled && errs.is_empty() {
+                let _ = tx.send(Msg::OpProgress {
+                    label: "Verifying copy…".to_string(),
+                    frac: 1.0,
+                    snap: Some(engine::ProgressSnap {
+                        done_bytes: 0, total_bytes: 0,
+                        done_files: pairs.len() as u64, total_files: pairs.len() as u64,
+                        speed_bps: 0.0, eta_secs: None,
+                        current: "Verifying copy…".to_string(),
+                    }),
+                });
                 let mismatches = verify::verify_pairs(&pairs);
                 for m in mismatches.iter().take(5) {
                     errors.push(format!("verify failed: {}", m.reason()));
@@ -2995,8 +3016,8 @@ impl App {
                 self.status.clear();
                 self.start_scan();
             }
-            Act::Copy => self.do_copy_cut(false),
-            Act::Cut => self.do_copy_cut(true),
+            Act::Copy => self.do_copy_cut(false, ctx),
+            Act::Cut => self.do_copy_cut(true, ctx),
             Act::Paste => {
                 let dest = self.active_cwd();
                 self.do_paste(dest, 0);
@@ -3304,6 +3325,8 @@ impl App {
         let frac = self.op_frac.unwrap_or(0.0).clamp(0.0, 1.0);
         let title = if paused {
             "Paused".to_string()
+        } else if frac >= 1.0 {
+            "Finishing…".to_string()
         } else if !self.op_title.is_empty() {
             self.op_title.clone()
         } else {
@@ -4015,6 +4038,11 @@ impl eframe::App for App {
         if self.theme_applied_dark != Some(self.settings.dark) {
             apply_theme(ctx, self.settings.dark);
             self.theme_applied_dark = Some(self.settings.dark);
+            // Dark title bar to match (was white on Cinnamon/Muffin):
+            // winit maps this to _GTK_THEME_VARIANT=dark on X11.
+            ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(
+                if self.settings.dark { egui::SystemTheme::Dark } else { egui::SystemTheme::Light },
+            ));
         }
         self.poll_messages(ctx);
         self.maybe_watch(ctx);
@@ -4549,24 +4577,7 @@ impl eframe::App for App {
                             .color(pal.muted),
                         );
                     }
-                    if let Some(label) = &self.op_label {
-                        ui.spinner();
-                        ui.label(
-                            egui::RichText::new(truncate_to(label, 80))
-                                .size(12.5)
-                                .color(pal.muted),
-                        );
-                        if let Some(ctl) = &self.op_ctl {
-                            let paused = ctl.paused.load(std::sync::atomic::Ordering::Relaxed);
-                            if ui.small_button(if paused { "Resume" } else { "Pause" }).clicked() {
-                                ctl.paused.store(!paused, std::sync::atomic::Ordering::Relaxed);
-                            }
-                            if ui.small_button("Cancel").clicked() {
-                                ctl.cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
-                                ctl.paused.store(false, std::sync::atomic::Ordering::Relaxed);
-                            }
-                        }
-                    } else if !self.status.is_empty() {
+                    if self.op_label.is_none() && !self.status.is_empty() {
                         ui.label(
                             egui::RichText::new(truncate_to(&self.status, 90))
                                 .size(12.5)
@@ -6996,7 +7007,8 @@ fn main() -> eframe::Result<()> {
         Box::new(move |cc| {
             apply_theme(&cc.egui_ctx, settings.dark);
             let mut app = App::new(start, settings, screenshot);
-            app.theme_applied_dark = Some(app.settings.dark);
+            // theme_applied_dark stays None so first update() sends
+            // SetTheme (dark title bar) to the window manager.
             if !explicit_path {
                 app.restore_session();
             }
@@ -7267,6 +7279,43 @@ mod tests {
         assert_eq!(fmt_eta(Some(12.0)), "12s left");
         assert_eq!(fmt_eta(Some(125.0)), "2m 05s left");
         assert_eq!(fmt_eta(None), "estimating…");
+    }
+
+    #[test]
+    fn parse_copied_files_gnome_and_uri_list() {
+        let dir = std::env::temp_dir();
+        let uri = format!("file://{}", dir.display());
+        assert_eq!(
+            parse_copied_files(&format!("copy\n{uri}\n")),
+            Some((vec![dir.clone()], false))
+        );
+        assert_eq!(
+            parse_copied_files(&format!("cut\n{uri}\n")),
+            Some((vec![dir.clone()], true))
+        );
+        assert_eq!(
+            parse_copied_files(&format!("{uri}\r\n")),
+            Some((vec![dir], false))
+        );
+        assert_eq!(parse_copied_files("hello"), None);
+        assert_eq!(parse_copied_files("copy\nfile:///nonexistent-astro-xyz\n"), None);
+    }
+
+    /// Real X11 round-trip: publish must serve TEXT (else egui-winit
+    /// swallows Ctrl+V) and the gnome target (Nemo). Needs DISPLAY;
+    /// run under xvfb-run. Skips silently without one.
+    #[test]
+    fn x11_clipboard_serves_text_and_gnome() {
+        if std::env::var_os("DISPLAY").is_none() {
+            return;
+        }
+        let dir = std::env::temp_dir();
+        assert!(publish_files_to_system_clipboard(&[dir.clone()], false));
+        let text = clipboard_x11::read("UTF8_STRING").expect("text target served");
+        assert!(text.contains(&dir.display().to_string()), "text={text:?}");
+        let gnome = clipboard_x11::read("x-special/gnome-copied-files").expect("gnome target");
+        assert!(gnome.starts_with("copy\nfile://"), "gnome={gnome:?}");
+        assert_eq!(read_files_from_system_clipboard(), Some((vec![dir], false)));
     }
 
     #[test]

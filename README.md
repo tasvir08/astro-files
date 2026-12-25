@@ -1,4 +1,4 @@
-# Astro Files 2.4.0
+# Astro Files 2.4.1
 
 An extremely fast, clean alternative file manager for Linux Mint.
 Native Rust desktop app (egui) — not a web page, no Electron, one small binary.
@@ -13,8 +13,8 @@ Small icon toolbar with tooltips — no big labeled buttons, no clutter text.
 
 ## Install on Mint (easiest)
 
-1. Download `astro-files_2.4.0_amd64.deb`
-2. Double-click it and click **Install** (or: `sudo apt install ./astro-files_2.4.0_amd64.deb`)
+1. Download `astro-files_2.4.1_amd64.deb`
+2. Double-click it and click **Install** (or: `sudo apt install ./astro-files_2.4.1_amd64.deb`)
 3. Open **Astro Files** from your application menu.
 
 Alternative (no sudo): unzip `astro-files.zip`, then run `./install.sh`.
@@ -28,7 +28,7 @@ The binary was built on Ubuntu 24.04, so it runs on current/newest Mint
 releases (glibc 2.39+). On much older Mint versions, build from source:
 install Rust from https://rustup.rs, then `cargo build --release`.
 
-## What's new in 2.4.0
+## What's new in 2.4.1
 
 - **UI/UX mastery pass**: deep-space blue-grey neutrals with one
   starlight-blue accent (no purple, no green-everywhere), tighter
