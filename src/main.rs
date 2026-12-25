@@ -31,6 +31,28 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+// Fixed chrome heights. These MUST stay exact: egui TopBottomPanel stores
+// its height from the previous frame's content rect, so any content that
+// allocates the panel's full height plus a little extra (the old toolbar
+// row + progress bar) grows the panel every frame until it eats the
+// sidebar and file list. That was the 2.1.0 copy-paste layout collapse.
+const TAB_BAR_H: f32 = 42.0;
+const TOOLBAR_H: f32 = 56.0;
+const TOOLBAR_ROW_H: f32 = 40.0;
+const STATUS_BAR_H: f32 = 30.0;
+const SIDEBAR_W: f32 = 236.0;
+
+/// Top/bottom chrome panel with a pinned height. exact_height also clamps
+/// any corrupted persisted panel state back to size on the next launch.
+fn fixed_height_panel(top: bool, id: &'static str, height: f32) -> egui::TopBottomPanel {
+    let panel = if top {
+        egui::TopBottomPanel::top(id)
+    } else {
+        egui::TopBottomPanel::bottom(id)
+    };
+    panel.resizable(false).exact_height(height)
+}
+
 // ---------------------------------------------------------------------------
 // Theme / design tokens
 // ---------------------------------------------------------------------------
@@ -3802,7 +3824,7 @@ impl eframe::App for App {
         self.handle_keys(ctx, &acts);
 
         // ---- Tab bar ------------------------------------------------------
-        egui::TopBottomPanel::top("tabs")
+        fixed_height_panel(true, "tabs2", TAB_BAR_H)
             .frame(
                 egui::Frame::none()
                     .fill(pal.sidebar)
@@ -3901,14 +3923,19 @@ impl eframe::App for App {
             });
 
         // ---- Toolbar ------------------------------------------------------
-        egui::TopBottomPanel::top("toolbar")
+        fixed_height_panel(true, "toolbar2", TOOLBAR_H)
             .frame(
                 egui::Frame::none()
                     .fill(pal.panel)
                     .inner_margin(egui::Margin::symmetric(12.0, 8.0)),
             )
             .show(ctx, |ui| {
-                ui.horizontal_centered(|ui| {
+                // Fixed-height row. Never horizontal_centered here: it
+                // allocates the panel's full available height.
+                ui.allocate_ui_with_layout(
+                    egui::vec2(ui.available_width(), TOOLBAR_ROW_H),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
                     if chevron_button(ui, &pal, 0, "Back (Alt+Left)", !self.back.is_empty())
                         .clicked()
@@ -4208,14 +4235,18 @@ impl eframe::App for App {
                             .map(|t| t.elapsed() > Duration::from_millis(150))
                             .unwrap_or(false));
                 if show_bar {
-                    ui.add_space(4.0);
+                    // Paint-only bar on the panel's bottom edge. It must
+                    // never allocate layout space: allocating below a
+                    // full-height row grew the toolbar panel every frame
+                    // during copy/paste until the whole layout collapsed.
                     let frac = self.op_frac.unwrap_or_else(|| {
                         let t = ctx.input(|i| i.time) as f32;
                         (t * 0.7).fract()
                     });
-                    let (rect, _) = ui.allocate_exact_size(
-                        egui::vec2(ui.available_width(), 3.0),
-                        egui::Sense::hover(),
+                    let full = ui.max_rect();
+                    let rect = egui::Rect::from_min_max(
+                        egui::pos2(full.left() - 12.0, full.bottom() + 5.0),
+                        egui::pos2(full.right() + 12.0, full.bottom() + 8.0),
                     );
                     ui.painter()
                         .rect_filled(rect, 1.5, pal.surface2);
@@ -4237,7 +4268,7 @@ impl eframe::App for App {
             });
 
         // ---- Status bar ---------------------------------------------------
-        egui::TopBottomPanel::bottom("status")
+        fixed_height_panel(false, "status2", STATUS_BAR_H)
             .frame(
                 egui::Frame::none()
                     .fill(pal.sidebar)
@@ -4324,7 +4355,7 @@ impl eframe::App for App {
         // ---- Sidebar ------------------------------------------------------
         egui::SidePanel::left("sidebar")
             .resizable(false)
-            .exact_width(236.0)
+            .exact_width(SIDEBAR_W)
             .frame(
                 egui::Frame::none()
                     .fill(pal.sidebar)
@@ -6746,6 +6777,104 @@ mod tests {
             is_symlink: false,
             size,
             modified: None,
+        }
+    }
+
+    /// Regression (2.1.0 copy-paste collapse): while a paste runs, the
+    /// toolbar must not grow frame by frame, and corrupted persisted
+    /// panel state must be clamped back. Simulates 90 progress frames.
+    #[test]
+    fn toolbar_panel_never_grows_during_paste_progress() {
+        let ctx = egui::Context::default();
+        // Phase 1: reproduce the 2.1.0 bug with the old structure
+        // (full-height row + allocated progress bar below it).
+        let mut buggy_central_h = 0.0f32;
+        for frame in 0..60 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(1240.0, 800.0),
+                )),
+                time: Some(frame as f64 / 60.0),
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::TopBottomPanel::top("toolbar2")
+                    .frame(egui::Frame::none().inner_margin(egui::Margin::symmetric(12.0, 8.0)))
+                    .show(ctx, |ui| {
+                        ui.horizontal_centered(|ui| {
+                            ui.label("Home > Downloads");
+                        });
+                        ui.add_space(4.0);
+                        let _ = ui.allocate_exact_size(
+                            egui::vec2(ui.available_width(), 3.0),
+                            egui::Sense::hover(),
+                        );
+                    });
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    buggy_central_h = ui.available_height();
+                });
+            });
+        }
+        assert!(
+            buggy_central_h < 400.0,
+            "old structure should reproduce the collapse, central {buggy_central_h}"
+        );
+        // Phase 2: fixed structure must recover even from that
+        // corrupted persisted panel state, and never grow again.
+        for frame in 0..90 {
+            let mut central_h = 0.0f32;
+            let mut sidebar_w = 0.0f32;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(1240.0, 800.0),
+                )),
+                time: Some(frame as f64 / 60.0),
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                fixed_height_panel(true, "tabs2", TAB_BAR_H).show(ctx, |ui| {
+                    ui.label("Downloads");
+                });
+                fixed_height_panel(true, "toolbar2", TOOLBAR_H)
+                    .frame(egui::Frame::none().inner_margin(egui::Margin::symmetric(12.0, 8.0)))
+                    .show(ctx, |ui| {
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(ui.available_width(), TOOLBAR_ROW_H),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.label("Home > Downloads");
+                            },
+                        );
+                        // Paint-only progress bar, as in the real toolbar.
+                        let full = ui.max_rect();
+                        let rect = egui::Rect::from_min_max(
+                            egui::pos2(full.left() - 12.0, full.bottom() + 5.0),
+                            egui::pos2(full.right() + 12.0, full.bottom() + 8.0),
+                        );
+                        ui.painter().rect_filled(rect, 1.5, egui::Color32::GREEN);
+                    });
+                fixed_height_panel(false, "status2", STATUS_BAR_H).show(ctx, |ui| {
+                    ui.label("10 items");
+                });
+                let resp = egui::SidePanel::left("sidebar")
+                    .resizable(false)
+                    .exact_width(SIDEBAR_W)
+                    .show(ctx, |ui| {
+                        ui.label("PLACES");
+                    });
+                sidebar_w = resp.response.rect.width();
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    central_h = ui.available_height();
+                    ui.label("files");
+                });
+            });
+            assert_eq!(sidebar_w, SIDEBAR_W, "frame {frame}: sidebar collapsed");
+            assert!(
+                central_h > 600.0,
+                "frame {frame}: central pane eaten, height {central_h}"
+            );
         }
     }
 
