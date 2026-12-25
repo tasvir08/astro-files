@@ -40,7 +40,7 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 // allocates the panel's full height plus a little extra (the old toolbar
 // row + progress bar) grows the panel every frame until it eats the
 // sidebar and file list. That was the 2.1.0 copy-paste layout collapse.
-const TAB_BAR_H: f32 = 38.0;
+const TAB_BAR_H: f32 = 40.0;
 const TOOLBAR_H: f32 = 50.0;
 const TOOLBAR_ROW_H: f32 = 36.0;
 const STATUS_BAR_H: f32 = 28.0;
@@ -55,6 +55,16 @@ fn fixed_height_panel(top: bool, id: &'static str, height: f32) -> egui::TopBott
         egui::TopBottomPanel::bottom(id)
     };
     panel.resizable(false).exact_height(height)
+}
+
+
+/// Equal tab width (Nemo/Explorer style): tabs share the bar evenly,
+/// shrink when many, never stretch past 208px for a short label.
+fn tab_width(available: f32, count: usize) -> f32 {
+    if count == 0 { return 208.0; }
+    // Reserve 38px for the + button and 2px gaps between tabs.
+    let usable = available - 38.0 - (count as f32) * 2.0;
+    (usable / count as f32).clamp(112.0, 208.0)
 }
 
 // ---------------------------------------------------------------------------
@@ -106,21 +116,22 @@ fn palette(dark: bool) -> Pal {
             danger: rgb(0xe0, 0x8a, 0x80),
         }
     } else {
+        // Full light theme: clean blue-grey, same accent family as dark.
         Pal {
-            bg: rgb(0xf2, 0xf5, 0xf2),
+            bg: rgb(0xf4, 0xf6, 0xf8),
             panel: rgb(0xff, 0xff, 0xff),
-            sidebar: rgb(0xe9, 0xef, 0xe9),
-            surface: rgb(0xff, 0xff, 0xff),
-            surface2: rgb(0xe6, 0xec, 0xe6),
-            border: rgb(0xd4, 0xdd, 0xd4),
-            text: rgb(0x1d, 0x26, 0x1f),
-            muted: rgb(0x5c, 0x6e, 0x60),
-            faint: rgb(0x8a, 0x99, 0x8d),
-            accent: rgb(0x2e, 0xa3, 0x5c),
-            accent_soft: rgb(0x2e, 0xa3, 0x5c),
+            sidebar: rgb(0xee, 0xf1, 0xf5),
+            surface: rgb(0xf7, 0xf9, 0xfb),
+            surface2: rgb(0xe8, 0xed, 0xf2),
+            border: rgb(0xd3, 0xdb, 0xe3),
+            text: rgb(0x1b, 0x24, 0x30),
+            muted: rgb(0x52, 0x60, 0x6e),
+            faint: rgb(0x71, 0x80, 0x8f),
+            accent: rgb(0x2f, 0x7f, 0xc4),
+            accent_soft: rgb(0x2f, 0x7f, 0xc4),
             on_accent: rgb(0xff, 0xff, 0xff),
-            hover: rgb(0xe4, 0xeb, 0xe4),
-            selected: rgb(0xd3, 0xeb, 0xd8),
+            hover: rgb(0xe6, 0xed, 0xf4),
+            selected: rgb(0xd7, 0xe8, 0xf7),
             danger: rgb(0xc0, 0x39, 0x2b),
         }
     }
@@ -3662,28 +3673,28 @@ impl App {
             ui.close_menu();
         }
         ui.separator();
-        if ui.button("Copy\tCtrl+C").clicked() {
+        if ui.button("Copy").clicked() {
             push(Act::Copy);
             ui.close_menu();
         }
-        if ui.button("Cut\tCtrl+X").clicked() {
+        if ui.button("Cut").clicked() {
             push(Act::Cut);
             ui.close_menu();
         }
-        if ui.button("Paste\tCtrl+V").clicked() {
+        if ui.button("Paste").clicked() {
             push(Act::Paste);
             ui.close_menu();
         }
         ui.separator();
-        if ui.button("Rename\tF2").clicked() {
+        if ui.button("Rename").clicked() {
             push(Act::Rename);
             ui.close_menu();
         }
-        if ui.button("Move to Trash\tDel").clicked() {
+        if ui.button("Move to Trash").clicked() {
             push(Act::Trash);
             ui.close_menu();
         }
-        if ui.button("Delete permanently\tShift+Del").clicked() {
+        if ui.button("Delete permanently").clicked() {
             push(Act::Permanent);
             ui.close_menu();
         }
@@ -3782,7 +3793,7 @@ impl App {
             push(Act::NewFile);
             ui.close_menu();
         }
-        if ui.button("Paste\tCtrl+V").clicked() {
+        if ui.button("Paste").clicked() {
             push(Act::Paste);
             ui.close_menu();
         }
@@ -3795,7 +3806,7 @@ impl App {
             push(Act::Refresh);
             ui.close_menu();
         }
-        if ui.button("Select all\tCtrl+A").clicked() {
+        if ui.button("Select all").clicked() {
             push(Act::SelectAll);
             ui.close_menu();
         }
@@ -3808,7 +3819,7 @@ impl App {
             push(Act::ToggleDual);
             ui.close_menu();
         }
-        if ui.button("Command palette\tCtrl+P").clicked() {
+        if ui.button("Command palette").clicked() {
             push(Act::Palette);
             ui.close_menu();
         }
@@ -4084,6 +4095,18 @@ impl eframe::App for App {
                 current: "holiday-video.mp4".to_string(),
             });
         }
+        // Demo tabs only (screenshot proof, no dialog).
+        if self.screenshot.is_some() && std::env::var_os("ASTRO_DEMO_TABS").is_some() && self.tabs.len() < 3 {
+            let home = home_dir();
+            self.tabs = vec![
+                Tab { cwd: home.clone(), back: Vec::new(), forward: Vec::new() },
+                Tab { cwd: home.join("Downloads"), back: Vec::new(), forward: Vec::new() },
+                Tab { cwd: home.join("Documents"), back: Vec::new(), forward: Vec::new() },
+            ];
+            self.active_tab = 1;
+            let dl = home.join("Downloads");
+            self.navigate_no_history(dl);
+        }
         // Demo conflict dialog + tabs for screenshot proof.
         if self.screenshot.is_some() && std::env::var_os("ASTRO_DEMO_CONFLICT").is_some()
             && matches!(self.dialog, Dialog::None) {
@@ -4136,25 +4159,27 @@ impl eframe::App for App {
         self.progress_popup(ctx, &pal);
 
         // ---- Tab bar ------------------------------------------------------
-        // Fixed 38px bar, 30px tabs centred in it. Tabs are painted into
-        // exact rects (no frame padding) so label, close x and + button
-        // share one baseline and nothing is clipped top/bottom.
+        // Nemo/Explorer-style tabs: 40px bar, 34px tabs attached to the
+        // bottom edge (rounded top, square bottom), equal widths, every
+        // tab a visible container. Active tab uses the toolbar colour so
+        // it merges with the toolbar below; inactive tabs are darker.
         fixed_height_panel(true, "tabs2", TAB_BAR_H)
             .frame(
                 egui::Frame::none()
                     .fill(pal.sidebar)
-                    .inner_margin(egui::Margin { left: 8.0, right: 8.0, top: 4.0, bottom: 4.0 }),
+                    .inner_margin(egui::Margin { left: 8.0, right: 8.0, top: 6.0, bottom: 0.0 }),
             )
             .show(ctx, |ui| {
                 ui.allocate_ui_with_layout(
-                    egui::vec2(ui.available_width(), 30.0),
+                    egui::vec2(ui.available_width(), 34.0),
                     egui::Layout::left_to_right(egui::Align::Center),
                     |ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.spacing_mut().item_spacing.x = 2.0;
                     let tab_labels: Vec<String> = self.tabs.iter().map(|t| {
                         if t.cwd == home_dir() { "Home".to_string() }
                         else { t.cwd.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "/".to_string()) }
                     }).collect();
+                    let tab_w = tab_width(ui.available_width(), tab_labels.len());
                     let mut switch_to: Option<usize> = None;
                     let mut close_idx: Option<usize> = None;
                     let mut pin_idx: Option<usize> = None;
@@ -4162,14 +4187,17 @@ impl eframe::App for App {
                         let active = i == self.active_tab;
                         let pinned = self.tabs.get(i).map(|t| self.pinned.contains(&t.cwd)).unwrap_or(false);
                         let show_close = self.tabs.len() > 1 && !pinned;
-                        let tab_w = (64.0 + label.chars().count() as f32 * 7.2).clamp(124.0, 204.0);
-                        let (rect, resp) = ui.allocate_exact_size(egui::vec2(tab_w, 30.0), egui::Sense::click());
+                        let (rect, resp) = ui.allocate_exact_size(egui::vec2(tab_w, 34.0), egui::Sense::click());
                         let hovered = resp.hovered();
-                        let fill = if active { pal.surface2 } else if hovered { pal.hover } else { egui::Color32::TRANSPARENT };
-                        ui.painter().rect_filled(rect, egui::Rounding::same(8.0), fill);
+                        let fill = if active { pal.panel } else if hovered { pal.hover } else { pal.surface };
+                        let rounding = egui::Rounding { nw: 9.0, ne: 9.0, sw: 0.0, se: 0.0 };
+                        ui.painter().rect_filled(rect, rounding, fill);
+                        ui.painter().rect_stroke(rect, rounding, egui::Stroke::new(1.0_f32, pal.border));
                         if active {
-                            // 2px accent underline, inset so it reads as one tab.
-                            let u = egui::Rect::from_min_max(egui::pos2(rect.left() + 10.0, rect.bottom() - 2.0), egui::pos2(rect.right() - 10.0, rect.bottom()));
+                            // Merge with toolbar: erase bottom border, accent on top.
+                            let cover = egui::Rect::from_min_max(egui::pos2(rect.left() + 1.0, rect.bottom() - 1.5), egui::pos2(rect.right() - 1.0, rect.bottom()));
+                            ui.painter().rect_filled(cover, 0.0, pal.panel);
+                            let u = egui::Rect::from_min_max(egui::pos2(rect.left() + 12.0, rect.top()), egui::pos2(rect.right() - 12.0, rect.top() + 2.0));
                             ui.painter().rect_filled(u, 1.0, pal.accent);
                         }
                         // Folder mark: small amber folder, vertically centred.
@@ -4209,14 +4237,14 @@ impl eframe::App for App {
                         if resp.secondary_clicked() { pin_idx = Some(i); }
                         let _ = resp.on_hover_text(self.tabs.get(i).map(|t| t.cwd.display().to_string()).unwrap_or_default());
                     }
-                    // New-tab + : same 30px height, painted plus, centred.
-                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::click());
-                    if resp.hovered() { ui.painter().rect_filled(rect, egui::Rounding::same(8.0), pal.hover); }
+                    // New-tab + : 32px square centred in the 34px tab row.
+                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(32.0, 34.0), egui::Sense::click());
+                    if resp.hovered() { ui.painter().rect_filled(rect.shrink2(egui::vec2(0.0, 3.0)), egui::Rounding::same(8.0), pal.hover); }
                     let c = rect.center();
                     let st = egui::Stroke::new(1.8_f32, pal.muted);
                     ui.painter().line_segment([egui::pos2(c.x - 5.0, c.y), egui::pos2(c.x + 5.0, c.y)], st);
                     ui.painter().line_segment([egui::pos2(c.x, c.y - 5.0), egui::pos2(c.x, c.y + 5.0)], st);
-                    if resp.on_hover_text("New tab (Ctrl+T)").clicked() {
+                    if resp.on_hover_text("New tab").clicked() {
                         let cwd = self.cwd.clone();
                         self.new_tab(cwd);
                     }
@@ -4247,13 +4275,13 @@ impl eframe::App for App {
                     egui::Layout::left_to_right(egui::Align::Center),
                     |ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    if chevron_button(ui, &pal, 0, "Back (Alt+Left)", !self.back.is_empty())
+                    if chevron_button(ui, &pal, 0, "Back", !self.back.is_empty())
                         .clicked()
                     {
                         acts.borrow_mut().push(Act::Back);
                     }
                     if chevron_button(ui, &pal, 1,
-                        "Forward (Alt+Right)",
+                        "Forward",
                         !self.forward.is_empty(),
                     )
                     .clicked()
@@ -4261,14 +4289,14 @@ impl eframe::App for App {
                         acts.borrow_mut().push(Act::Forward);
                     }
                     if chevron_button(ui, &pal, 2,
-                        "Up one folder (Backspace)",
+                        "Up one folder",
                         self.cwd.parent().is_some(),
                     )
                     .clicked()
                     {
                         acts.borrow_mut().push(Act::Up);
                     }
-                    if icon_button(ui, &pal, "⟳", "Refresh (F5)", true).clicked() {
+                    if icon_button(ui, &pal, "⟳", "Refresh", true).clicked() {
                         acts.borrow_mut().push(Act::Refresh);
                     }
                     ui.add_space(6.0);
@@ -4380,7 +4408,7 @@ impl eframe::App for App {
                         }
                         // Pencil inside right edge of the same rect.
                         let mut pencil_ui = ui.new_child(egui::UiBuilder::new().max_rect(pencil_rect).layout(egui::Layout::centered_and_justified(egui::Direction::LeftToRight)));
-                        if toolbar_icon(&mut pencil_ui, &pal, 8, "Edit path (Ctrl+L)", true, self.path_editing).clicked() {
+                        if toolbar_icon(&mut pencil_ui, &pal, 8, "Edit path", true, self.path_editing).clicked() {
                             self.path_editing = !self.path_editing;
                             if self.path_editing {
                                 self.path_text = real_dir_of(&self.cwd).display().to_string();
@@ -4394,7 +4422,7 @@ impl eframe::App for App {
                         [200.0, 34.0],
                         egui::TextEdit::singleline(&mut self.filter_text)
                             .id(egui::Id::new("filter_edit"))
-                            .hint_text("Search… ext:pdf content:word")
+                            .hint_text("Search")
                             .vertical_align(egui::Align::Center),
                     );
                     if self.focus_filter {
@@ -4419,7 +4447,7 @@ impl eframe::App for App {
                     if self.searching
                         && ui
                             .button("×")
-                            .on_hover_text("Stop search, back to folder (Esc)")
+                            .on_hover_text("Stop search")
                             .clicked()
                     {
                         self.next_gen();
@@ -4430,20 +4458,20 @@ impl eframe::App for App {
                     }
 
                     // Small icon actions (tooltips on hover)
-                    if toolbar_icon(ui, &pal, 0, "New folder (Ctrl+Shift+N)", true, false).clicked() {
+                    if toolbar_icon(ui, &pal, 0, "New folder", true, false).clicked() {
                         acts.borrow_mut().push(Act::NewFolder);
                     }
                     if toolbar_icon(ui, &pal, 1, "New file", true, false).clicked() {
                         acts.borrow_mut().push(Act::NewFile);
                     }
                     let can_paste = self.clipboard.is_some();
-                    if toolbar_icon(ui, &pal, 2, "Paste (Ctrl+V)", can_paste, false).clicked() {
+                    if toolbar_icon(ui, &pal, 2, "Paste", can_paste, false).clicked() {
                         acts.borrow_mut().push(Act::Paste);
                     }
                     if toolbar_icon(ui, &pal, 3, "Open terminal here", true, false).clicked() {
                         acts.borrow_mut().push(Act::Terminal);
                     }
-                    if toolbar_icon(ui, &pal, 4, "Show hidden files (Ctrl+H)", true, self.settings.hidden).clicked() {
+                    if toolbar_icon(ui, &pal, 4, "Show hidden files", true, self.settings.hidden).clicked() {
                         self.settings.hidden = !self.settings.hidden;
                         save_settings(&self.settings);
                         self.refilter();
@@ -4461,76 +4489,58 @@ impl eframe::App for App {
                         self.settings.grid = true;
                         save_settings(&self.settings);
                     }
-                    if toolbar_icon(ui, &pal, 5, "Preview pane (Ctrl+Shift+V)", true, self.settings.preview).clicked() {
+                    if toolbar_icon(ui, &pal, 5, "Preview pane", true, self.settings.preview).clicked() {
                         self.settings.preview = !self.settings.preview;
                         save_settings(&self.settings);
                         self.update_preview();
                     }
                     ui.spacing_mut().button_padding = egui::vec2(7.0, 7.0);
                     ui.menu_button(egui::RichText::new("⚙").size(15.0), |ui| {
+                        ui.set_min_width(252.0);
+                        ui.spacing_mut().item_spacing = egui::vec2(4.0, 2.0);
                         let mut changed = false;
-                        if ui.checkbox(&mut self.settings.dark, "Dark theme").changed() {
-                            changed = true;
-                        }
-                        if ui.checkbox(&mut self.settings.compact, "Compact rows").changed() {
-                            changed = true;
-                        }
-                        if ui.checkbox(&mut self.settings.hidden, "Hidden files").changed() {
-                            changed = true;
-                            self.refilter();
-                        }
-                        if ui.checkbox(&mut self.settings.folders_first, "Folders first").changed() {
-                            changed = true;
-                            self.resort_and_refilter();
-                        }
-                        if ui.checkbox(&mut self.settings.preview, "Preview pane").changed() {
-                            changed = true;
-                            self.update_preview();
-                        }
-                        if ui.checkbox(&mut self.settings.verify_copy, "Verify copies in background (slower)").changed() {
-                            changed = true;
-                        }
-                        ui.separator();
-                        ui.label(egui::RichText::new("Group by").size(11.5).color(pal.faint));
+                        // Clean sectioned settings: full-width toggle rows.
+                        let section = |ui: &mut egui::Ui, title: &str| {
+                            ui.add_space(4.0);
+                            ui.label(egui::RichText::new(title).size(11.0).strong().color(pal.faint));
+                        };
+                        let toggle = |ui: &mut egui::Ui, on: bool, label: &str| -> bool {
+                            let text = if on { format!("✓  {label}") } else { format!("    {label}") };
+                            ui.add_sized([252.0, 28.0], egui::SelectableLabel::new(on, text)).clicked()
+                        };
+                        section(ui, "APPEARANCE");
+                        if toggle(ui, self.settings.dark, "Dark theme") { self.settings.dark = !self.settings.dark; changed = true; }
+                        if toggle(ui, !self.settings.dark, "Light theme") { self.settings.dark = false; changed = true; }
+                        if toggle(ui, self.settings.compact, "Compact rows") { self.settings.compact = !self.settings.compact; changed = true; }
+                        section(ui, "VIEW");
+                        if toggle(ui, self.settings.hidden, "Hidden files") { self.settings.hidden = !self.settings.hidden; changed = true; self.refilter(); }
+                        if toggle(ui, self.settings.folders_first, "Folders first") { self.settings.folders_first = !self.settings.folders_first; changed = true; self.resort_and_refilter(); }
+                        if toggle(ui, self.settings.preview, "Preview pane") { self.settings.preview = !self.settings.preview; changed = true; self.update_preview(); }
+                        if toggle(ui, self.dual, "Dual pane") { self.toggle_dual(); }
+                        section(ui, "GROUP BY");
                         for (v, label) in [(0u8, "No grouping"), (1, "Type"), (2, "Date")] {
-                            if ui.selectable_label(self.settings.group == v, label).clicked() {
+                            if toggle(ui, self.settings.group == v, label) {
                                 self.settings.group = v;
                                 changed = true;
                                 self.resort_and_refilter();
                                 ui.close_menu();
                             }
                         }
-                        ui.separator();
-                        if ui.checkbox(&mut self.dual, "Dual pane (F3)").changed() {
-                            let want = self.dual;
-                            self.dual = !want;
-                            self.toggle_dual();
-                        }
+                        section(ui, "TOOLS");
+                        if toggle(ui, self.settings.verify_copy, "Verify copies in background") { self.settings.verify_copy = !self.settings.verify_copy; changed = true; }
                         let is_default_fm = extras::default_fm().as_deref() == Some("astro-files.desktop");
-                        if ui.button(if is_default_fm { "✓ Default file manager (click to restore previous)" } else { "Make Astro the default file manager" }).clicked() {
-                            acts.borrow_mut().push(Act::ToggleDefaultFm);
-                            ui.close_menu();
-                        }
-                        if ui.button("Disk usage here…").clicked() {
-                            acts.borrow_mut().push(Act::DiskUsage);
-                            ui.close_menu();
-                        }
-                        if ui.button("Bulk rename selected…").clicked() {
-                            acts.borrow_mut().push(Act::BulkRename);
-                            ui.close_menu();
-                        }
-                        if ui.button("Command palette (Ctrl+P)").clicked() {
-                            acts.borrow_mut().push(Act::Palette);
-                            ui.close_menu();
-                        }
-                        if ui.button("Speed test…").clicked() {
-                            acts.borrow_mut().push(Act::Benchmark);
-                            ui.close_menu();
-                        }
-                        ui.separator();
-                        if ui.button("Keyboard shortcuts").clicked() {
-                            acts.borrow_mut().push(Act::Help);
-                            ui.close_menu();
+                        for (label, act) in [
+                            (if is_default_fm { "✓  Default file manager" } else { "    Make default file manager" }, Act::ToggleDefaultFm),
+                            ("    Disk usage here", Act::DiskUsage),
+                            ("    Bulk rename selected", Act::BulkRename),
+                            ("    Command palette", Act::Palette),
+                            ("    Speed test", Act::Benchmark),
+                            ("    Keyboard shortcuts", Act::Help),
+                        ] {
+                            if ui.add_sized([252.0, 28.0], egui::SelectableLabel::new(false, label)).clicked() {
+                                acts.borrow_mut().push(act);
+                                ui.close_menu();
+                            }
                         }
                         if changed {
                             save_settings(&self.settings);
@@ -4985,11 +4995,11 @@ impl App {
             let resp = ui.add(egui::Label::new(egui::RichText::new(label).size(12.5).color(if active { pal.text } else { pal.muted }).strong()).sense(egui::Sense::click()));
             if resp.clicked() { self.active_pane = 1; }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if icon_button(ui, pal, "⇥", "Move selected here from other pane (Ctrl+Shift+M)", true).clicked() {
+                if icon_button(ui, pal, "⇥", "Move selected here", true).clicked() {
                     self.active_pane = 0;
                     acts.borrow_mut().push(Act::MoveToOtherPane);
                 }
-                if icon_button(ui, pal, "⧉", "Copy selected here from other pane (Ctrl+Shift+C)", true).clicked() {
+                if icon_button(ui, pal, "⧉", "Copy selected here", true).clicked() {
                     self.active_pane = 0;
                     acts.borrow_mut().push(Act::CopyToOtherPane);
                 }
@@ -5017,10 +5027,11 @@ impl App {
                     } else if resp.hovered() {
                         ui.painter().rect_filled(r, 9.0, pal.hover);
                     }
-                    let badge = egui::Rect::from_min_size(egui::pos2(r.left() + 8.0, r.center().y - 15.0), egui::vec2(30.0, 30.0));
+                    let bs = if self.settings.compact { 20.0 } else { 28.0 };
+                    let badge = egui::Rect::from_min_size(egui::pos2(r.left() + 8.0, r.center().y - bs / 2.0), egui::vec2(bs, bs));
                     draw_badge(ui.painter(), badge, e.cat, self.settings.dark);
-                    ui.painter().text(egui::pos2(r.left() + 48.0, r.center().y), egui::Align2::LEFT_CENTER,
-                        truncate_to(&e.name, 42), egui::FontId::proportional(13.5), pal.text);
+                    ui.painter().text(egui::pos2(r.left() + 16.0 + bs, r.center().y), egui::Align2::LEFT_CENTER,
+                        truncate_to(&e.name, 42), egui::FontId::proportional(if self.settings.compact { 13.0 } else { 13.5 }), pal.text);
                     ui.painter().text(egui::pos2(r.right() - 10.0, r.center().y), egui::Align2::RIGHT_CENTER,
                         &e.size_text, egui::FontId::proportional(12.0), pal.muted);
                     let drag_paths = if is_sel {
@@ -5054,8 +5065,8 @@ impl App {
             ("Copy", "copy"), ("Cut", "cut"), ("Paste", "paste"),
             ("Rename / bulk rename", "rename"), ("Bulk rename selected", "bulk"),
             ("Move to Trash", "trash"), ("Undo", "undo"), ("Redo", "redo"),
-            ("Toggle dual pane (F3)", "dual"), ("Copy to other pane", "copy-other"),
-            ("Move to other pane", "move-other"), ("Quick Look (Space)", "quicklook"),
+            ("Toggle dual pane", "dual"), ("Copy to other pane", "copy-other"),
+            ("Move to other pane", "move-other"), ("Quick Look", "quicklook"),
             ("Disk usage here", "disk"), ("Compress to .zip", "zip"),
             ("Open terminal here", "terminal"), ("Refresh", "refresh"),
             ("Select all", "select-all"), ("Toggle hidden files", "hidden"),
@@ -5065,7 +5076,7 @@ impl App {
             ("Speed test", "benchmark"), ("Keyboard shortcuts", "help"),
             ("Go home", "home"), ("Go Downloads", "downloads"), ("Go Documents", "documents"),
             ("Find duplicates here", "dupes"), ("Resize / convert selected images", "batch-img"),
-            ("Undo history (Ctrl+Shift+H)", "history"), ("Open in VS Code (Ctrl+Shift+O)", "vscode"),
+            ("Undo history", "history"), ("Open in VS Code", "vscode"),
             ("Secure delete selected", "secure-del"),
         ];
         let q = query.to_lowercase();
@@ -5082,7 +5093,7 @@ impl App {
             .show(ctx, |ui| {
                 ui.set_width(460.0);
                 let resp = ui.add_sized([460.0, 36.0], egui::TextEdit::singleline(&mut query)
-                    .hint_text("Type a command…  (Esc to close)").vertical_align(egui::Align::Center));
+                    .hint_text("Type a command").vertical_align(egui::Align::Center));
                 resp.request_focus();
                 if ui.input(|i| i.key_pressed(egui::Key::ArrowDown)) { sel = (sel + 1).min(filtered.len().saturating_sub(1)); }
                 if ui.input(|i| i.key_pressed(egui::Key::ArrowUp)) { sel = sel.saturating_sub(1); }
@@ -5167,7 +5178,7 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new(truncate_to(&e.name, 56)).strong().size(16.0).color(pal.text));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if icon_button(ui, pal, "×", "Close (Esc)", true).clicked() { close = true; }
+                        if icon_button(ui, pal, "×", "Close", true).clicked() { close = true; }
                         ui.label(egui::RichText::new(format!("{} / {}", pos + 1, self.display.len())).size(12.0).color(pal.faint));
                     });
                 });
@@ -5284,7 +5295,7 @@ impl App {
                     .strong(),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if icon_button(ui, pal, "×", "Hide preview (Ctrl+Shift+V)", true).clicked() {
+                if icon_button(ui, pal, "×", "Hide preview", true).clicked() {
                     self.settings.preview = false;
                     save_settings(&self.settings);
                 }
@@ -5784,7 +5795,7 @@ impl App {
                         pal.text
                     };
                     let meta_color = if dimmed { pal.faint } else { pal.muted };
-                    let badge_size = if compact { 22.0 } else { 28.0 };
+                    let badge_size = if compact { 20.0 } else { 28.0 };
                     let badge = egui::Rect::from_min_size(
                         egui::pos2(
                             rect.left() + 8.0,
@@ -5816,13 +5827,13 @@ impl App {
                     let painter = ui.painter();
                     let name_x = rect.left() + 8.0 + badge_size + 10.0;
                     let max_name_chars =
-                        (((name_w - badge_size - 26.0) / 7.8) as usize).max(4);
+                        (((name_w - badge_size - 26.0) / if compact { 7.0 } else { 7.8 }) as usize).max(4);
                     let name_y = if self.searching && !compact { rect.center().y - 8.0 } else { rect.center().y };
                     painter.text(
                         egui::pos2(name_x, name_y),
                         egui::Align2::LEFT_CENTER,
                         truncate_to(&e.name, max_name_chars),
-                        egui::FontId::proportional(if compact { 13.5 } else { 15.0 }),
+                        egui::FontId::proportional(if compact { 13.0 } else { 15.0 }),
                         name_color,
                     );
                     if self.searching && !compact {
@@ -5861,14 +5872,14 @@ impl App {
                         egui::pos2(rect.left() + name_w + size_w - 10.0, rect.center().y),
                         egui::Align2::RIGHT_CENTER,
                         &e.size_text,
-                        egui::FontId::proportional(13.0),
+                        egui::FontId::proportional(if compact { 12.0 } else { 13.0 }),
                         meta_color,
                     );
                     painter.text(
                         egui::pos2(rect.left() + name_w + size_w + 12.0, rect.center().y),
                         egui::Align2::LEFT_CENTER,
                         &e.mod_text,
-                        egui::FontId::proportional(13.0),
+                        egui::FontId::proportional(if compact { 12.0 } else { 13.0 }),
                         meta_color,
                     );
                     painter.text(
@@ -5878,7 +5889,7 @@ impl App {
                         ),
                         egui::Align2::LEFT_CENTER,
                         truncate_to(&e.kind, 15),
-                        egui::FontId::proportional(13.0),
+                        egui::FontId::proportional(if compact { 12.0 } else { 13.0 }),
                         meta_color,
                     );
                     // Drag source: selected set if this row is selected.
@@ -6387,9 +6398,9 @@ impl App {
                                 ui.add(b)
                             };
                             if btn(ui, "Replace", false).on_hover_text("Overwrite the existing files").clicked() { action = Some(1); }
-                            if btn(ui, "Keep both", true).on_hover_text("Keep existing and paste with a new name (Enter)").clicked() { action = Some(3); }
+                            if btn(ui, "Keep both", true).on_hover_text("Keep existing and paste with a new name").clicked() { action = Some(3); }
                             if btn(ui, "Skip", false).on_hover_text("Skip existing, paste the rest").clicked() { action = Some(2); }
-                            if btn(ui, "Cancel", false).on_hover_text("Cancel paste (Esc)").clicked() { action = Some(0); }
+                            if btn(ui, "Cancel", false).on_hover_text("Cancel paste").clicked() { action = Some(0); }
                         });
                     });
                 if action.is_none() && ctx.input(|i| i.key_pressed(egui::Key::Enter)) { action = Some(3); }
@@ -6978,6 +6989,7 @@ fn main() -> eframe::Result<()> {
             }
             "--grid" => settings.grid = true,
             "--light" => settings.dark = false,
+            "--dark" => settings.dark = true,
             "--compact" => settings.compact = true,
             "--no-preview" => settings.preview = false,
             "--screenshot" => {
@@ -7079,6 +7091,15 @@ fn main() -> eframe::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tab_width_equal_and_capped() {
+        assert_eq!(tab_width(1240.0, 1), 208.0);
+        assert_eq!(tab_width(1240.0, 3), 208.0);
+        let w = tab_width(700.0, 5);
+        assert!((112.0..=208.0).contains(&w));
+        assert_eq!(tab_width(400.0, 10), 112.0);
+    }
 
     fn entry(name: &str, is_dir: bool, size: u64) -> Entry {
         let path = PathBuf::from(format!("/tmp/{name}"));
