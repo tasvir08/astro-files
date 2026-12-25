@@ -9,6 +9,11 @@
 //! comfortable/compact density, persisted settings, async file operations
 //! with progress, and a much faster sort (precomputed lowercase names).
 
+mod archive;
+mod engine;
+mod extras;
+mod search_index;
+
 use eframe::egui;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsStr;
@@ -170,6 +175,7 @@ struct Settings {
     preview: bool,
     sort_key: SortKey,
     sort_asc: bool,
+    group: u8, // 0 none, 1 type, 2 date
 }
 
 impl Default for Settings {
@@ -183,6 +189,7 @@ impl Default for Settings {
             preview: true,
             sort_key: SortKey::Name,
             sort_asc: true,
+            group: 0,
         }
     }
 }
@@ -217,6 +224,7 @@ fn load_settings() -> Settings {
                 "folders_first" => s.folders_first = b,
                 "preview" => s.preview = b,
                 "sort_asc" => s.sort_asc = b,
+                "group" => s.group = v.trim().parse().unwrap_or(0),
                 "sort" => {
                     s.sort_key = match v.trim() {
                         "size" => SortKey::Size,
@@ -244,7 +252,7 @@ fn save_settings(s: &Settings) {
         SortKey::Type => "type",
     };
     let text = format!(
-        "dark={}\ncompact={}\ngrid={}\nhidden={}\nfolders_first={}\npreview={}\nsort={}\nsort_asc={}\n",
+        "dark={}\ncompact={}\ngrid={}\nhidden={}\nfolders_first={}\npreview={}\nsort={}\nsort_asc={}\ngroup={}\n",
         s.dark as u8,
         s.compact as u8,
         s.grid as u8,
@@ -253,6 +261,7 @@ fn save_settings(s: &Settings) {
         s.preview as u8,
         sort,
         s.sort_asc as u8,
+        s.group,
     );
     let _ = fs::write(path, text);
 }
@@ -329,6 +338,7 @@ struct Entry {
     cat: Cat,
     size_text: String,
     mod_text: String,
+    parent_text: String,
 }
 
 enum Msg {
@@ -377,6 +387,13 @@ enum Msg {
         path: PathBuf,
         fingerprint: u64,
     },
+    IndexReady { count: usize, ms: f64 },
+    GitReady { cwd: PathBuf, info: Option<extras::GitInfo> },
+    FolderSizes { cwd: PathBuf, sizes: HashMap<PathBuf, u64> },
+    DiskUsage { rows: Vec<(PathBuf, u64, bool)> },
+    ArchiveListed { gen: u64, entries: Result<Vec<archive::ArchiveEntry>, String> },
+    BenchmarkDone { text: String },
+    Pane2Scan { cwd: PathBuf, entries: Vec<Entry> },
 }
 
 /// Cheap order-independent fingerprint of a folder's contents (names +
@@ -404,6 +421,8 @@ enum Undo {
     Rename { from: PathBuf, to: PathBuf },
     Move { pairs: Vec<(PathBuf, PathBuf)> }, // (original, current)
     Created { paths: Vec<PathBuf> },
+    Trash { originals: Vec<PathBuf> },
+    BulkRename { pairs: Vec<(PathBuf, PathBuf)> },
 }
 
 fn home_dir() -> PathBuf {
@@ -446,7 +465,7 @@ fn category_of(path: &Path, is_dir: bool, is_symlink: bool) -> Cat {
 }
 
 fn is_image_ext(ext: &str) -> bool {
-    matches!(ext, "png" | "jpg" | "jpeg" | "gif" | "bmp")
+    matches!(ext, "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp")
 }
 
 fn is_text_ext(ext: &str) -> bool {
@@ -454,7 +473,7 @@ fn is_text_ext(ext: &str) -> bool {
         ext,
         "txt" | "md" | "log" | "rs" | "py" | "js" | "ts" | "c" | "h" | "cpp" | "hpp" | "java"
             | "go" | "sh" | "html" | "css" | "json" | "toml" | "yaml" | "yml" | "xml" | "csv"
-            | "ini" | "cfg" | "conf" | "desktop" | "gitignore" | ""
+            | "ini" | "cfg" | "conf" | "desktop" | "gitignore" | "svg" | ""
     )
 }
 
@@ -497,6 +516,7 @@ fn entry_from(dir_entry: &fs::DirEntry, offset_secs: i64) -> Entry {
         mod_text: modified
             .map(|t| format_time(t, offset_secs))
             .unwrap_or_default(),
+        parent_text: path.parent().map(|p| p.display().to_string()).unwrap_or_default(),
         name,
         path,
         is_dir,
@@ -1080,6 +1100,9 @@ enum Dialog {
     ConfirmOverwrite { conflicts: Vec<String>, pending: PendingPaste },
     Properties { entry: Entry, lines: Vec<(String, String)> },
     Help,
+    BulkRename { paths: Vec<PathBuf>, pattern: String },
+    DiskUsage { rows: Option<Vec<(PathBuf, u64, bool)>> },
+    Benchmark { text: Option<String> },
 }
 
 #[derive(Clone)]
@@ -1125,6 +1148,22 @@ struct PreviewState {
 #[derive(Clone)]
 struct DragPayload {
     paths: Vec<PathBuf>,
+}
+
+#[derive(Clone)]
+struct PaneState {
+    cwd: PathBuf,
+    entries: Vec<Entry>,
+    selected: HashSet<PathBuf>,
+    anchor: Option<usize>,
+    back: Vec<PathBuf>,
+    forward: Vec<PathBuf>,
+    loading: bool,
+}
+impl PaneState {
+    fn new(cwd: PathBuf) -> Self {
+        PaneState { cwd, entries: Vec::new(), selected: HashSet::new(), anchor: None, back: Vec::new(), forward: Vec::new(), loading: false }
+    }
 }
 
 struct App {
@@ -1181,6 +1220,29 @@ struct App {
     screenshot: Option<PathBuf>,
     screenshot_frames: u32,
     screenshot_done: bool,
+    redo_stack: Vec<Undo>,
+    op_ctl: Option<engine::OpControl>,
+    op_detail: String,
+    index: search_index::SharedIndex,
+    index_count: usize,
+    search_global: bool,
+    filter_changed_at: Option<Instant>,
+    last_filter: String,
+    git: Option<extras::GitInfo>,
+    folder_sizes: HashMap<PathBuf, u64>,
+    tags: HashMap<PathBuf, u8>,
+    bookmarks: Vec<(String, PathBuf)>,
+    mounts_list: Vec<(String, PathBuf)>,
+    mounts_refreshed: Instant,
+    dual: bool,
+    pane2: PaneState,
+    active_pane: u8,
+    palette: Option<(String, usize)>,
+    quicklook: Option<usize>,
+    pinned: HashSet<PathBuf>,
+    archive_cache: Option<(PathBuf, Vec<archive::ArchiveEntry>)>,
+    default_fm_cache: Option<String>,
+    session_restored: bool,
 }
 
 impl App {
@@ -1263,7 +1325,39 @@ impl App {
             screenshot,
             screenshot_frames: 0,
             screenshot_done: false,
+            redo_stack: Vec::new(),
+            op_ctl: None,
+            op_detail: String::new(),
+            index: search_index::shared(),
+            index_count: 0,
+            search_global: false,
+            filter_changed_at: None,
+            last_filter: String::new(),
+            git: None,
+            folder_sizes: HashMap::new(),
+            tags: extras::load_tags(),
+            bookmarks: extras::gtk_bookmarks(),
+            mounts_list: extras::mounts(),
+            mounts_refreshed: Instant::now(),
+            dual: false,
+            pane2: PaneState::new(home.clone()),
+            active_pane: 0,
+            palette: None,
+            quicklook: None,
+            pinned: HashSet::new(),
+            archive_cache: None,
+            default_fm_cache: None,
+            session_restored: false,
         };
+        // Instant search index: cache load + background rebuild, never blocks UI.
+        {
+            let tx = app.tx.clone();
+            let shared = app.index.clone();
+            search_index::start_indexer(shared, move |count, ms| {
+                let _ = tx.send(Msg::IndexReady { count, ms });
+            });
+        }
+        app.refresh_git();
         app.start_scan();
         app
     }
@@ -1289,6 +1383,34 @@ impl App {
 
     fn start_scan(&mut self) {
         self.watch_last_check = Instant::now();
+        self.search_global = false;
+        if let Some((archive_path, inner)) = parse_archive_loc(&self.cwd) {
+            // Archive browsing: use cached index or list on a worker.
+            if let Some((cached_path, entries)) = &self.archive_cache {
+                if *cached_path == archive_path {
+                    let kids = archive::children(entries, &inner);
+                    self.entries = kids.iter().map(|k| {
+                        let name = k.inner.rsplit('/').next().unwrap_or(&k.inner).to_string();
+                        let modified = k.modified.map(|secs| UNIX_EPOCH + Duration::from_secs(secs.max(0) as u64));
+                        make_entry(archive_loc(&archive_path, &k.inner), name, k.is_dir, k.size, modified, self.offset_secs)
+                    }).collect();
+                    self.loading = false;
+                    self.loading_since = None;
+                    self.resort_and_refilter();
+                    return;
+                }
+            }
+            let gen = self.next_gen();
+            self.loading = true;
+            self.loading_since = Some(Instant::now());
+            self.searching = false;
+            let tx = self.tx.clone();
+            std::thread::spawn(move || {
+                let entries = archive::list_archive(&archive_path);
+                let _ = tx.send(Msg::ArchiveListed { gen, entries });
+            });
+            return;
+        }
         let gen = self.next_gen();
         self.loading = true;
         self.loading_since = Some(Instant::now());
@@ -1316,6 +1438,26 @@ impl App {
         if query.is_empty() {
             return;
         }
+        // Instant global search from the home index when available.
+        let idx_opt = self.index.read().ok().and_then(|g| g.clone());
+        if let Some(idx) = idx_opt {
+            if !idx.is_empty() {
+                let t0 = Instant::now();
+                let hits = search_index::query(&idx, &query, 200);
+                let offset = self.offset_secs;
+                self.entries = hits.iter().filter_map(|&i| entry_for_path(Path::new(&idx.paths[i]), offset)).collect();
+                self.display = (0..self.entries.len()).collect();
+                self.searching = true;
+                self.search_global = true;
+                self.loading = false;
+                self.loading_since = None;
+                self.scan_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                self.status = format!("{} result(s) for \u{201c}{query}\u{201d} · index of {} files · {:.1} ms · Esc to return", self.entries.len(), idx.len(), self.scan_ms);
+                self.clear_selection();
+                return;
+            }
+        }
+        self.search_global = false;
         let gen = self.next_gen();
         self.loading = true;
         self.loading_since = Some(Instant::now());
@@ -1453,6 +1595,8 @@ impl App {
                 } => {
                     self.op_label = None;
                     self.op_frac = None;
+                    self.op_ctl = None;
+                    self.op_detail.clear();
                     if let Some(conflicts_str) = label.strip_prefix("__overwrite__") {
                         // Paste worker found conflicts: ask, then re-run.
                         let conflicts: Vec<String> =
@@ -1569,6 +1713,57 @@ impl App {
                         }
                     }
                 }
+                Msg::IndexReady { count, ms } => {
+                    self.index_count = count;
+                    if ms > 0.0 && self.status.is_empty() {
+                        self.status = format!("Search index ready: {count} files ({ms:.0} ms)");
+                    }
+                }
+                Msg::GitReady { cwd, info } => {
+                    if cwd == real_dir_of(&self.cwd) { self.git = info; }
+                }
+                Msg::FolderSizes { cwd, sizes } => {
+                    self.folder_sizes.extend(sizes);
+                    if cwd == self.cwd {
+                        for e in &mut self.entries {
+                            if let Some(sz) = self.folder_sizes.get(&e.path) {
+                                e.size = *sz;
+                                e.size_text = human_size(*sz);
+                            }
+                        }
+                        self.resort_and_refilter();
+                    }
+                }
+                Msg::DiskUsage { rows } => {
+                    self.dialog = Dialog::DiskUsage { rows: Some(rows) };
+                }
+                Msg::ArchiveListed { gen, entries } if gen == cur => {
+                    match entries {
+                        Ok(list) => {
+                            if let Some((archive_path, _)) = parse_archive_loc(&self.cwd) {
+                                self.archive_cache = Some((archive_path, list));
+                                self.loading = false;
+                                self.start_scan();
+                            }
+                        }
+                        Err(e) => {
+                            self.loading = false;
+                            self.loading_since = None;
+                            self.toast(format!("Cannot open archive: {e}"), ToastKind::Error);
+                        }
+                    }
+                }
+                Msg::BenchmarkDone { text } => {
+                    self.dialog = Dialog::Benchmark { text: Some(text) };
+                }
+                Msg::Pane2Scan { cwd, entries } => {
+                    if cwd == self.pane2.cwd {
+                        self.pane2.entries = entries;
+                        self.pane2.loading = false;
+                        let existing: HashSet<PathBuf> = self.pane2.entries.iter().map(|e| e.path.clone()).collect();
+                        self.pane2.selected.retain(|p| existing.contains(p));
+                    }
+                }
                 _ => {}
             }
         }
@@ -1601,7 +1796,13 @@ impl App {
             }
         }
         self.was_focused = focused;
+        if self.mounts_refreshed.elapsed() > Duration::from_secs(15) {
+            self.mounts_refreshed = Instant::now();
+            self.mounts_list = extras::mounts();
+            self.bookmarks = extras::gtk_bookmarks();
+        }
         if self.watch_pending
+            || self.in_archive()
             || self.searching
             || self.loading
             || self.watch_last_check.elapsed() < Duration::from_millis(1500)
@@ -1636,6 +1837,22 @@ impl App {
     }
 
     fn resort_and_refilter(&mut self) {
+        if self.search_global {
+            self.display = (0..self.entries.len()).collect();
+            return;
+        }
+        if self.settings.group != 0 && !self.searching {
+            let group = self.settings.group;
+            self.entries.sort_by(|a, b| {
+                let ga = if group == 1 { extras::group_label(a.cat, a.is_dir) } else { extras::date_group(a.modified) };
+                let gb = if group == 1 { extras::group_label(b.cat, b.is_dir) } else { extras::date_group(b.modified) };
+                // Folders/Today first via fixed ordering weight
+                let w = |g: &str| match g { "Folders" => 0, "Today" => 0, "Yesterday" => 1, "This week" => 2, "This month" => 3, "Older" => 9, _ => 5 };
+                w(ga).cmp(&w(gb)).then(ga.cmp(gb)).then(a.name_lower.cmp(&b.name_lower))
+            });
+            self.refilter();
+            return;
+        }
         sort_entries(
             &mut self.entries,
             self.settings.sort_key,
@@ -1689,6 +1906,28 @@ impl App {
     }
 
     fn navigate(&mut self, path: PathBuf, record_history: bool) {
+        if parse_archive_loc(&path).is_some() {
+            if record_history && path != self.cwd {
+                self.back.push(self.cwd.clone());
+                self.forward.clear();
+            }
+            self.cwd = path;
+            self.path_text = self.cwd.display().to_string();
+            self.path_editing = false;
+            self.filter_text.clear();
+            self.clear_selection();
+            self.status.clear();
+            self.sync_tab();
+            self.watch_fingerprint = None;
+            self.start_scan();
+            return;
+        }
+        // Opening an archive file browses inside it.
+        if path.is_file() && archive::is_archive(&path) {
+            let loc = archive_loc(&path, "");
+            self.navigate(loc, record_history);
+            return;
+        }
         let path = if path.is_dir() {
             path
         } else if path.exists() {
@@ -1710,7 +1949,9 @@ impl App {
         self.status.clear();
         self.sync_tab();
         self.watch_fingerprint = None;
+        self.refresh_git();
         self.start_scan();
+        self.save_session_now();
     }
 
     fn navigate_no_history(&mut self, path: PathBuf) {
@@ -1722,7 +1963,9 @@ impl App {
         self.status.clear();
         self.sync_tab();
         self.watch_fingerprint = None;
+        self.refresh_git();
         self.start_scan();
+        self.save_session_now();
     }
 
     fn go_back(&mut self) {
@@ -1740,6 +1983,16 @@ impl App {
     }
 
     fn go_up(&mut self) {
+        if let Some((archive_path, inner)) = parse_archive_loc(&self.cwd) {
+            if inner.is_empty() {
+                let parent = archive_path.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("/"));
+                self.navigate(parent, true);
+            } else {
+                let parent_inner = inner.rsplit_once('/').map(|(p, _)| p.to_string()).unwrap_or_default();
+                self.navigate(archive_loc(&archive_path, &parent_inner), true);
+            }
+            return;
+        }
         if let Some(parent) = self.cwd.parent().map(|p| p.to_path_buf()) {
             self.navigate(parent, true);
         }
@@ -1807,8 +2060,24 @@ impl App {
 
     fn open_entry(&mut self, idx: usize) {
         if let Some(e) = self.entries.get(idx).cloned() {
-            if e.is_dir {
+            if let Some((archive_path, inner)) = parse_archive_loc(&e.path) {
+                if e.is_dir {
+                    self.navigate(e.path, true);
+                } else {
+                    let tx = self.tx.clone();
+                    let name = e.name.clone();
+                    std::thread::spawn(move || {
+                        let msg = match archive::extract_entry_to_temp(&archive_path, &inner) {
+                            Ok(tmp) => { open_with_default(&tmp); format!("Opening {name} (extracted to cache) …") }
+                            Err(err) => format!("Cannot open {name}: {err}"),
+                        };
+                        let _ = tx.send(Msg::OpDone { label: msg, error: None, undo: None, refresh: false });
+                    });
+                }
+            } else if e.is_dir {
                 self.navigate(e.path, true);
+            } else if archive::is_archive(&e.path) {
+                self.navigate(archive_loc(&e.path, ""), true);
             } else {
                 open_with_default(&e.path);
                 self.toast(format!("Opening {} …", e.name), ToastKind::Info);
@@ -1817,7 +2086,11 @@ impl App {
     }
 
     fn do_copy_cut(&mut self, cut: bool) {
-        let paths = self.selected_paths();
+        if self.in_archive() && self.active_pane == 0 {
+            self.toast("Archive is read-only — use Extract", ToastKind::Info);
+            return;
+        }
+        let paths = self.active_selected_paths();
         if paths.is_empty() {
             return;
         }
@@ -1833,177 +2106,134 @@ impl App {
         self.clipboard = Some((paths, cut));
     }
 
-    /// Paste into dest_dir. Conflict check first (same-folder copies
-    /// auto-rename). Actual copying runs on a worker thread with progress.
-    fn do_paste(&mut self, dest_dir: PathBuf, overwrite: bool) {
+    /// Paste into dest_dir. mode: 0=ask on conflict, 1=replace, 2=skip,
+    /// 3=keep both (auto-rename). Copy/move runs on the parallel engine
+    /// with speed/ETA progress and pause/cancel.
+    fn do_paste(&mut self, dest_dir: PathBuf, mode: u8) {
+        if parse_archive_loc(&dest_dir).is_some() {
+            self.toast("Archives are read-only — extract first", ToastKind::Info);
+            return;
+        }
         self.pending_dest = Some(dest_dir.clone());
-        // Prefer files copied in another app (Nemo) when present; fall back
-        // to the internal clipboard. Reading the system clipboard can block
-        // briefly, so resolve it on the worker thread.
         let internal = self.clipboard.clone();
         let tx = self.tx.clone();
+        let ctl = engine::OpControl::new();
+        self.op_ctl = Some(ctl.clone());
         self.op_label = Some("Pasting…".to_string());
+        self.op_frac = Some(0.0);
         std::thread::spawn(move || {
             let (paths, cut) = match read_files_from_system_clipboard() {
                 Some(sys) => sys,
                 None => match internal {
                     Some(v) => v,
                     None => {
-                        let _ = tx.send(Msg::OpDone {
-                            label: "Nothing to paste".to_string(),
-                            error: None,
-                            undo: None,
-                            refresh: false,
-                        });
+                        let _ = tx.send(Msg::OpDone { label: "Nothing to paste".to_string(), error: None, undo: None, refresh: false });
                         return;
                     }
                 },
             };
-            if !overwrite {
-                let conflicts: Vec<String> = paths
-                    .iter()
-                    .filter(|p| {
-                        p.parent() != Some(dest_dir.as_path())
-                            && p.file_name()
-                                .map(|n| dest_dir.join(n).exists())
-                                .unwrap_or(false)
-                    })
-                    .map(|p| {
-                        p.file_name()
-                            .unwrap_or(OsStr::new("?"))
-                            .to_string_lossy()
-                            .into_owned()
-                    })
+            // Archive-internal paths cannot be pasted directly.
+            let paths: Vec<PathBuf> = paths.into_iter().filter(|p| parse_archive_loc(p).is_none()).collect();
+            if paths.is_empty() {
+                let _ = tx.send(Msg::OpDone { label: "Nothing to paste (archive entries are read-only)".to_string(), error: None, undo: None, refresh: false });
+                return;
+            }
+            if mode == 0 {
+                let conflicts: Vec<String> = paths.iter()
+                    .filter(|p| p.parent() != Some(dest_dir.as_path()) && p.file_name().map(|n| dest_dir.join(n).exists()).unwrap_or(false))
+                    .map(|p| p.file_name().unwrap_or(OsStr::new("?")).to_string_lossy().into_owned())
                     .collect();
                 if !conflicts.is_empty() {
-                    // Ask on the UI thread via a special label round-trip:
-                    // encode conflicts in the error channel is ugly, so use
-                    // OpDone with refresh=false and a marker prefix.
                     let _ = tx.send(Msg::OpDone {
                         label: format!("__overwrite__{}", conflicts.join("\n")),
-                        error: Some(format!(
-                            "{}|{}",
-                            if cut { "cut" } else { "copy" },
-                            paths
-                                .iter()
-                                .map(|p| p.display().to_string())
-                                .collect::<Vec<_>>()
-                                .join("\n")
-                        )),
-                        undo: None,
-                        refresh: false,
+                        error: Some(format!("{}|{}", if cut { "cut" } else { "copy" }, paths.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("\n"))),
+                        undo: None, refresh: false,
                     });
                     return;
                 }
             }
-            let total: u64 = if cut {
-                0
-            } else {
-                paths.iter().map(|p| total_size(p)).sum()
-            };
-            let mut done_bytes = 0u64;
-            let mut errors = Vec::new();
-            let mut done = 0usize;
-            let mut undo_pairs: Vec<(PathBuf, PathBuf)> = Vec::new();
-            let tx2 = tx.clone();
-            let mut last_report = Instant::now();
+            let mut pairs: Vec<(PathBuf, PathBuf)> = Vec::new();
+            let mut errors: Vec<String> = Vec::new();
+            let mut backups: Vec<(PathBuf, PathBuf)> = Vec::new(); // (backup, dst)
+            let mut skipped = 0usize;
             for src in &paths {
-                let name = src
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "file".to_string());
+                let name = src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file".to_string());
                 let same_dir = src.parent() == Some(dest_dir.as_path());
-                if cut && same_dir {
-                    continue;
-                }
+                if cut && same_dir { continue; }
                 if src.is_dir() && dest_dir.starts_with(src) {
                     errors.push(format!("{name}: cannot paste a folder into itself"));
                     continue;
                 }
-                let dst = if same_dir && !cut {
-                    unique_dest(&dest_dir, &name)
-                } else {
-                    dest_dir.join(&name)
-                };
-                // Safer overwrite: rename the old item aside first, restore
-                // it if the copy/move fails, delete it only on success.
-                let backup = if dst.exists() && overwrite {
-                    let b = unique_dest(&dest_dir, &format!(".{name}.astro-backup"));
-                    match fs::rename(&dst, &b) {
-                        Ok(()) => Some(b),
-                        Err(_) => {
-                            let _ = remove_path(&dst);
-                            None
+                let mut dst = dest_dir.join(&name);
+                if dst.exists() || dst.symlink_metadata().is_ok() {
+                    if same_dir && !cut {
+                        dst = unique_dest(&dest_dir, &name);
+                    } else {
+                        match mode {
+                            2 => { skipped += 1; continue; }
+                            3 => { dst = unique_dest(&dest_dir, &name); }
+                            _ => {
+                                // Replace safely: rename old aside, delete on success.
+                                let b = unique_dest(&dest_dir, &format!(".{name}.astro-backup"));
+                                match fs::rename(&dst, &b) {
+                                    Ok(()) => backups.push((b, dst.clone())),
+                                    Err(_) => { let _ = remove_path(&dst); }
+                                }
+                            }
                         }
-                    }
-                } else {
-                    None
-                };
-                let result = if cut {
-                    move_path(src, &dst)
-                } else {
-                    let tx3 = tx2.clone();
-                    let last_sent = std::cell::Cell::new(Instant::now());
-                    copy_recursive_progress(src, &dst, &mut done_bytes, total, &move |frac| {
-                        if last_sent.get().elapsed() > Duration::from_millis(80) {
-                            last_sent.set(Instant::now());
-                            let _ = tx3.send(Msg::OpProgress {
-                                label: "Copying…".to_string(),
-                                frac,
-                            });
-                        }
-                    })
-                };
-                match result {
-                    Ok(()) => {
-                        if let Some(b) = &backup {
-                            let _ = remove_path(b);
-                        }
-                        done += 1;
-                        if cut {
-                            undo_pairs.push((src.clone(), dst.clone()));
-                        }
-                    }
-                    Err(e) => {
-                        if let Some(b) = &backup {
-                            let _ = remove_path(&dst);
-                            let _ = fs::rename(b, &dst);
-                        }
-                        errors.push(format!("{name}: {e}"));
                     }
                 }
-                if last_report.elapsed() > Duration::from_millis(120) {
-                    last_report = Instant::now();
-                    let _ = tx.send(Msg::OpProgress {
-                        label: format!(
-                            "{} {done}/{} item(s)…",
-                            if cut { "Moving" } else { "Copying" },
-                            paths.len()
-                        ),
-                        frac: if total > 0 {
-                            done_bytes as f32 / total as f32
-                        } else {
-                            done as f32 / paths.len().max(1) as f32
-                        },
-                    });
+                pairs.push((src.clone(), dst));
+            }
+            if pairs.is_empty() {
+                let _ = tx.send(Msg::OpDone {
+                    label: if skipped > 0 { format!("Skipped {skipped} existing item(s)") } else { "Nothing to paste".to_string() },
+                    error: if errors.is_empty() { None } else { Some(errors.join("; ")) },
+                    undo: None, refresh: true,
+                });
+                return;
+            }
+            let tx2 = tx.clone();
+            let verb = if cut { "Moving" } else { "Copying" };
+            let progress = move |snap: engine::ProgressSnap| {
+                let speed = if snap.speed_bps > 0.0 { format!(" · {}/s", human_size(snap.speed_bps as u64)) } else { String::new() };
+                let eta = snap.eta_secs.filter(|e| *e > 0.5).map(|e| format!(" · {}s left", e.ceil() as u64)).unwrap_or_default();
+                let _ = tx2.send(Msg::OpProgress {
+                    label: format!("{verb} {}/{} files · {} / {}{speed}{eta}", snap.done_files, snap.total_files, human_size(snap.done_bytes), human_size(snap.total_bytes)),
+                    frac: snap.frac(),
+                });
+            };
+            let mut errs = if cut {
+                engine::move_pairs(&pairs, &ctl, &progress)
+            } else {
+                engine::copy_pairs(&pairs, &ctl, &progress)
+            };
+            let cancelled = errs.iter().any(|e| e == "cancelled");
+            errs.retain(|e| e != "cancelled");
+            errors.extend(errs);
+            // Backups: delete on success, restore on failure/cancel where dst missing.
+            for (b, dst) in &backups {
+                if errors.is_empty() && !cancelled {
+                    let _ = remove_path(b);
+                } else if !dst.exists() {
+                    let _ = fs::rename(b, dst);
+                } else {
+                    let _ = remove_path(b);
                 }
             }
+            let done = pairs.len();
             let _ = tx.send(Msg::OpDone {
-                label: format!(
-                    "{} {done} item(s) into {}",
-                    if cut { "Moved" } else { "Pasted" },
-                    dest_dir.display()
-                ),
-                error: if errors.is_empty() {
-                    None
+                label: if cancelled {
+                    format!("{verb} cancelled")
+                } else if skipped > 0 {
+                    format!("{} {done} item(s) into {} (skipped {skipped})", if cut { "Moved" } else { "Pasted" }, dest_dir.display())
                 } else {
-                    Some(errors.join("; "))
+                    format!("{} {done} item(s) into {}", if cut { "Moved" } else { "Pasted" }, dest_dir.display())
                 },
-                undo: if cut && !undo_pairs.is_empty() {
-                    Some(Undo::Move { pairs: undo_pairs })
-                } else {
-                    None
-                },
+                error: if errors.is_empty() { None } else { Some(errors.join("; ")) },
+                undo: if cut && !cancelled && errors.is_empty() {
+                    Some(Undo::Move { pairs: pairs.clone() })
+                } else { None },
                 refresh: true,
             });
         });
@@ -2020,11 +2250,11 @@ impl App {
             return;
         }
         self.clipboard = Some((paths, !copy));
-        self.do_paste(dest_dir, false);
+        self.do_paste(dest_dir, 0);
     }
 
     fn do_trash_selected(&mut self) {
-        let paths = self.selected_paths();
+        let paths = self.active_selected_paths();
         if paths.is_empty() {
             return;
         }
@@ -2032,11 +2262,13 @@ impl App {
         self.op_label = Some("Moving to Trash…".to_string());
         std::thread::spawn(move || {
             let n = paths.len();
+            let originals = paths.clone();
             let result = trash_paths(&paths);
+            let ok = result.is_ok();
             let _ = tx.send(Msg::OpDone {
                 label: format!("Moved {n} item(s) to Trash"),
                 error: result.err(),
-                undo: None,
+                undo: if ok { Some(Undo::Trash { originals }) } else { None },
                 refresh: true,
             });
         });
@@ -2067,45 +2299,58 @@ impl App {
         self.clear_selection();
     }
 
-    fn do_undo(&mut self) {
-        let Some(undo) = self.undo_stack.pop() else {
-            self.toast("Nothing to undo", ToastKind::Info);
+    fn do_undo(&mut self) { self.do_undo_redo(false); }
+    fn do_redo(&mut self) { self.do_undo_redo(true); }
+    fn do_undo_redo(&mut self, redo: bool) {
+        let undo = if redo { self.redo_stack.pop() } else { self.undo_stack.pop() };
+        let Some(undo) = undo else {
+            self.toast(if redo { "Nothing to redo" } else { "Nothing to undo" }, ToastKind::Info);
             return;
         };
+        // Compute the inverse to push onto the opposite stack.
+        let inverse = match &undo {
+            Undo::Rename { from, to } => Undo::Rename { from: to.clone(), to: from.clone() },
+            Undo::Move { pairs } => Undo::Move { pairs: pairs.iter().map(|(a, b)| (b.clone(), a.clone())).collect() },
+            // Created execution = trash; Trash execution = restore.
+            Undo::Created { paths } => if redo { Undo::Trash { originals: paths.clone() } } else { Undo::Created { paths: paths.clone() } },
+            Undo::Trash { originals } => Undo::Created { paths: originals.clone() },
+            Undo::BulkRename { pairs } => Undo::BulkRename { pairs: pairs.iter().map(|(a, b)| (b.clone(), a.clone())).collect() },
+        };
+        if redo { self.undo_stack.push(inverse); } else { self.redo_stack.push(inverse); }
         let tx = self.tx.clone();
+        let verb = if redo { "Redid" } else { "Undid" };
         std::thread::spawn(move || {
-            let (label, result) = match undo {
+            let (label, result): (String, Result<(), String>) = match undo {
                 Undo::Rename { from, to } => (
-                    format!(
-                        "Undid rename → {}",
-                        from.file_name()
-                            .unwrap_or(OsStr::new("?"))
-                            .to_string_lossy()
-                    ),
+                    format!("{verb} rename → {}", from.file_name().unwrap_or(OsStr::new("?")).to_string_lossy()),
                     fs::rename(&to, &from).map_err(|e| e.to_string()),
                 ),
                 Undo::Move { pairs } => {
                     let n = pairs.len();
                     let mut res = Ok(());
                     for (orig, cur) in pairs.iter().rev() {
-                        if let Err(e) = move_path(cur, orig) {
-                            res = Err(e);
-                            break;
-                        }
+                        if let Err(e) = move_path(cur, orig) { res = Err(e); break; }
                     }
-                    (format!("Undid move of {n} item(s)"), res)
+                    (format!("{verb} move of {n} item(s)"), res)
                 }
                 Undo::Created { paths } => {
+                    // Undo-create = trash; redo-trash = trash again. Both land here
+                    // when the inverse mapping routes Created->Trash.
                     let n = paths.len();
-                    (format!("Undid creation of {n} item(s)"), trash_paths(&paths))
+                    (format!("{verb}: moved {n} item(s) to Trash"), trash_paths(&paths))
+                }
+                Undo::Trash { originals } => {
+                    let n = extras::restore_by_originals(&originals);
+                    if n > 0 { (format!("{verb}: restored {n} item(s) from Trash"), Ok(())) }
+                    else { ("Nothing restored from Trash".to_string(), Err("originals not found in Trash".into())) }
+                }
+                Undo::BulkRename { pairs } => {
+                    let plan: Vec<(PathBuf, PathBuf, Option<String>)> = pairs.iter().map(|(a, b)| (b.clone(), a.clone(), None)).collect();
+                    let n = pairs.len();
+                    (format!("{verb} bulk rename of {n} item(s)"), extras::bulk_rename_execute(&plan).map(|_| ()))
                 }
             };
-            let _ = tx.send(Msg::OpDone {
-                label,
-                error: result.err(),
-                undo: None,
-                refresh: true,
-            });
+            let _ = tx.send(Msg::OpDone { label, error: result.err(), undo: None, refresh: true });
         });
     }
 
@@ -2118,6 +2363,11 @@ impl App {
         if e.is_dir {
             let count = fs::read_dir(&e.path).map(|r| r.count()).unwrap_or(0);
             lines.push(("Contents".into(), format!("{count} item(s) (top level)")));
+            if let Some(sz) = self.folder_sizes.get(&e.path) {
+                lines.push(("Folder size".into(), format!("{} ({} bytes)", human_size(*sz), sz)));
+            } else if e.size > 0 {
+                lines.push(("Folder size".into(), human_size(e.size)));
+            }
         } else {
             lines.push((
                 "Size".into(),
@@ -2246,6 +2496,176 @@ impl App {
 }
 
 // ---------------------------------------------------------------------------
+// v2 helpers: archive locations, entry factory, benchmark
+// ---------------------------------------------------------------------------
+
+const ARCHIVE_MARKER: &str = ".astro-archive";
+fn archive_loc(archive: &Path, inner: &str) -> PathBuf {
+    let mut p = archive.to_path_buf();
+    p.push(ARCHIVE_MARKER);
+    if !inner.is_empty() { p.push(inner); }
+    p
+}
+fn parse_archive_loc(path: &Path) -> Option<(PathBuf, String)> {
+    let s = path.to_string_lossy();
+    let marker = format!("/{ARCHIVE_MARKER}");
+    let pos = s.find(&marker)?;
+    let archive = PathBuf::from(&s[..pos]);
+    if !archive::is_archive(&archive) { return None; }
+    let rest = &s[pos + marker.len()..];
+    let inner = rest.trim_start_matches('/').to_string();
+    Some((archive, inner))
+}
+fn real_dir_of(path: &Path) -> PathBuf {
+    if let Some((archive, _)) = parse_archive_loc(path) {
+        archive.parent().map(|p| p.to_path_buf()).unwrap_or(archive)
+    } else { path.to_path_buf() }
+}
+
+fn make_entry(path: PathBuf, name: String, is_dir: bool, size: u64, modified: Option<SystemTime>, offset_secs: i64) -> Entry {
+    Entry {
+        name_lower: name.to_lowercase(),
+        hidden: name.starts_with('.'),
+        kind: kind_of(&path, is_dir),
+        cat: category_of(&path, is_dir, false),
+        size_text: if is_dir { "—".to_string() } else { human_size(size) },
+        mod_text: modified.map(|t| format_time(t, offset_secs)).unwrap_or_default(),
+        parent_text: path.parent().map(|p| p.display().to_string()).unwrap_or_default(),
+        name, path, is_dir, is_symlink: false, size, modified,
+    }
+}
+fn entry_for_path(path: &Path, offset_secs: i64) -> Option<Entry> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    let is_dir = path.is_dir();
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string());
+    let mut e = make_entry(path.to_path_buf(), name, is_dir, if is_dir { 0 } else { meta.len() }, meta.modified().ok(), offset_secs);
+    e.is_symlink = meta.file_type().is_symlink();
+    if e.is_symlink && !is_dir { e.cat = Cat::Link; }
+    Some(e)
+}
+
+/// Built-in speed test: scan 20k, copy 10k small files, index build+query.
+/// Runs on a worker thread (or CLI). Cleans up its temp tree.
+fn run_benchmark() -> String {
+    let base = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from)
+        .unwrap_or_else(|| home_dir().join(".cache"))
+        .join("astro-files").join(format!("bench-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let src = base.join("src");
+    let _ = fs::create_dir_all(&src);
+    for i in 0..20_100 {
+        let _ = fs::write(src.join(format!("file-{i:05}.txt")), b"astro benchmark payload 0123456789");
+    }
+    let t0 = Instant::now();
+    let mut scanned = scan_dir(&src, 0).unwrap_or_default();
+    let scan_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let entries = scanned.len();
+    let ts = Instant::now();
+    sort_entries(&mut scanned, SortKey::Name, true, true);
+    let sort_ms = ts.elapsed().as_secs_f64() * 1000.0;
+    // copy 10k of them
+    let copy_src = base.join("copy-src");
+    let _ = fs::create_dir_all(&copy_src);
+    for i in 0..10_000 {
+        let _ = fs::hard_link(src.join(format!("file-{i:05}.txt")), copy_src.join(format!("file-{i:05}.txt")));
+    }
+    let ctl = engine::OpControl::new();
+    let t1 = Instant::now();
+    let errs = engine::copy_pairs(&[(copy_src, base.join("copy-dst"))], &ctl, &|_| {});
+    let copy_ms = t1.elapsed().as_secs_f64() * 1000.0;
+    let t2 = Instant::now();
+    let idx = search_index::build_index(&src);
+    let index_ms = t2.elapsed().as_secs_f64() * 1000.0;
+    let t3 = Instant::now();
+    let hits = search_index::query(&idx, "file-123", 200);
+    let query_ms = t3.elapsed().as_secs_f64() * 1000.0;
+    let _ = fs::remove_dir_all(&base);
+    format!(
+        "Astro Files speed test\n\nScan+sort 20,100 files: {:.1} ms (scan {scan_ms:.1} + sort {sort_ms:.1}, {entries} items)\nCopy 10,000 small files: {copy_ms:.1} ms{}\nSearch index build (20,100): {index_ms:.1} ms\nSearch query: {query_ms:.2} ms ({} results)",
+        scan_ms + sort_ms,
+        if errs.is_empty() { String::new() } else { format!(" ({} errors)", errs.len()) },
+        hits.len()
+    )
+}
+
+impl App {
+    fn save_session_now(&self) {
+        if self.screenshot.is_some() { return; }
+        let mut tabs: Vec<PathBuf> = self.tabs.iter().map(|t| real_dir_of(&t.cwd)).collect();
+        if let Some(t) = tabs.get_mut(self.active_tab) { *t = real_dir_of(&self.cwd); }
+        extras::save_session(&tabs, &self.pinned, self.active_tab, self.dual, &self.pane2.cwd);
+    }
+    fn restore_session(&mut self) {
+        if self.screenshot.is_some() { return; }
+        if let Some((tabs, pinned, active, dual, pane2)) = extras::load_session() {
+            self.tabs = tabs.iter().map(|p| Tab { cwd: p.clone(), back: Vec::new(), forward: Vec::new() }).collect();
+            self.pinned = pinned;
+            self.active_tab = active.min(self.tabs.len() - 1);
+            self.dual = dual;
+            if let Some(p) = pane2 { self.pane2.cwd = p; }
+            let cwd = self.tabs[self.active_tab].cwd.clone();
+            self.session_restored = true;
+            if self.dual { self.scan_pane2(); }
+            self.navigate_no_history(cwd);
+        }
+    }
+    fn refresh_git(&mut self) {
+        let cwd = real_dir_of(&self.cwd);
+        self.git = None;
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let info = extras::find_git_root(&cwd).map(|root| extras::git_status(&root));
+            let _ = tx.send(Msg::GitReady { cwd, info });
+        });
+    }
+    fn scan_pane2(&mut self) {
+        self.pane2.loading = true;
+        let cwd = self.pane2.cwd.clone();
+        let tx = self.tx.clone();
+        let offset = self.offset_secs;
+        let hidden = self.settings.hidden;
+        std::thread::spawn(move || {
+            let mut entries = scan_dir(&cwd, offset).unwrap_or_default();
+            if !hidden { entries.retain(|e| !e.hidden); }
+            sort_entries(&mut entries, SortKey::Name, true, true);
+            let _ = tx.send(Msg::Pane2Scan { cwd, entries });
+        });
+    }
+    fn navigate_pane2(&mut self, path: PathBuf) {
+        if !path.is_dir() { return; }
+        if path != self.pane2.cwd {
+            self.pane2.back.push(self.pane2.cwd.clone());
+            self.pane2.forward.clear();
+        }
+        self.pane2.cwd = path;
+        self.pane2.selected.clear();
+        self.pane2.anchor = None;
+        self.scan_pane2();
+        self.save_session_now();
+    }
+    fn toggle_dual(&mut self) {
+        self.dual = !self.dual;
+        if self.dual {
+            if self.pane2.entries.is_empty() { self.pane2.cwd = real_dir_of(&self.cwd); }
+            self.scan_pane2();
+        } else {
+            self.active_pane = 0;
+        }
+        self.save_session_now();
+    }
+    fn active_cwd(&self) -> PathBuf {
+        if self.dual && self.active_pane == 1 { self.pane2.cwd.clone() } else { real_dir_of(&self.cwd) }
+    }
+    fn active_selected_paths(&self) -> Vec<PathBuf> {
+        if self.dual && self.active_pane == 1 {
+            self.pane2.entries.iter().filter(|e| self.pane2.selected.contains(&e.path)).map(|e| e.path.clone()).collect()
+        } else { self.selected_paths() }
+    }
+    fn in_archive(&self) -> bool { parse_archive_loc(&self.cwd).is_some() }
+    fn is_trash_dir(&self) -> bool { self.cwd == home_dir().join(".local/share/Trash/files") }
+}
+
+// ---------------------------------------------------------------------------
 // Actions / keyboard / selection
 // ---------------------------------------------------------------------------
 
@@ -2274,7 +2694,23 @@ enum Act {
     SelectAll,
     Sort(SortKey),
     Undo,
+    Redo,
     Drop { paths: Vec<PathBuf>, dest: PathBuf, copy: bool },
+    OpenContaining(PathBuf),
+    ExtractHere(PathBuf),
+    CompressZip,
+    BulkRename,
+    FolderSize(PathBuf),
+    DiskUsage,
+    Tag(PathBuf, u8),
+    RestoreTrash(PathBuf),
+    CopyToOtherPane,
+    MoveToOtherPane,
+    ToggleDual,
+    QuickLook,
+    Palette,
+    Benchmark,
+    ToggleDefaultFm,
 }
 
 impl App {
@@ -2306,11 +2742,14 @@ impl App {
             Act::Copy => self.do_copy_cut(false),
             Act::Cut => self.do_copy_cut(true),
             Act::Paste => {
-                let dest = self.cwd.clone();
-                self.do_paste(dest, false);
+                let dest = self.active_cwd();
+                self.do_paste(dest, 0);
             }
             Act::Rename => {
-                if let Some(p) = self.selected_paths().into_iter().next() {
+                if self.active_selected_paths().len() >= 2 {
+                    let paths = self.active_selected_paths();
+                    self.dialog = Dialog::BulkRename { paths, pattern: "{name}-{n:03}".to_string() };
+                } else if let Some(p) = self.active_selected_paths().into_iter().next() {
                     let text = p
                         .file_name()
                         .map(|n| n.to_string_lossy().into_owned())
@@ -2320,7 +2759,7 @@ impl App {
             }
             Act::Trash => self.do_trash_selected(),
             Act::Permanent => {
-                let paths = self.selected_paths();
+                let paths = self.active_selected_paths();
                 if !paths.is_empty() {
                     self.dialog = Dialog::ConfirmPermanent { paths };
                 }
@@ -2348,9 +2787,9 @@ impl App {
                 self.toast(format!("Copied path: {s}"), ToastKind::Ok);
             }
             Act::Terminal => {
-                if open_terminal_here(&self.cwd) {
+                if open_terminal_here(&self.active_cwd()) {
                     self.toast(
-                        format!("Terminal opened in {}", self.cwd.display()),
+                        format!("Terminal opened in {}", self.active_cwd().display()),
                         ToastKind::Ok,
                     );
                 } else {
@@ -2378,10 +2817,145 @@ impl App {
                 self.resort_and_refilter();
             }
             Act::Undo => self.do_undo(),
+            Act::Redo => self.do_redo(),
+            Act::OpenContaining(p) => {
+                if let Some(parent) = p.parent().map(|x| x.to_path_buf()) {
+                    self.filter_text.clear();
+                    self.searching = false;
+                    self.search_global = false;
+                    self.navigate(parent, true);
+                    self.selected.insert(p);
+                }
+            }
+            Act::ExtractHere(p) => {
+                let dest_parent = real_dir_of(&self.cwd);
+                let stem = p.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "extracted".into());
+                let stem = stem.strip_suffix(".tar").unwrap_or(&stem).to_string();
+                let dest = unique_dest(&dest_parent, &stem);
+                let tx = self.tx.clone();
+                self.op_label = Some("Extracting…".into());
+                std::thread::spawn(move || {
+                    let r = archive::extract_archive(&p, &dest);
+                    let _ = tx.send(Msg::OpDone {
+                        label: match &r { Ok(n) => format!("Extracted {n} file(s) to {}", dest.display()), Err(_) => "Extract failed".into() },
+                        error: r.err(), undo: None, refresh: true,
+                    });
+                });
+            }
+            Act::CompressZip => {
+                let paths = self.active_selected_paths();
+                if !paths.is_empty() {
+                    let dest_dir = self.active_cwd();
+                    let base = if paths.len() == 1 {
+                        paths[0].file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "archive".into())
+                    } else { "archive".to_string() };
+                    let dest = unique_dest(&dest_dir, &format!("{base}.zip"));
+                    let tx = self.tx.clone();
+                    self.op_label = Some("Compressing…".into());
+                    std::thread::spawn(move || {
+                        let r = archive::create_zip(&paths, &dest);
+                        let _ = tx.send(Msg::OpDone {
+                            label: format!("Created {}", dest.display()),
+                            error: r.err(), undo: None, refresh: true,
+                        });
+                    });
+                }
+            }
+            Act::BulkRename => {
+                let paths = self.active_selected_paths();
+                if paths.len() >= 2 {
+                    self.dialog = Dialog::BulkRename { paths, pattern: "{name}-{n:03}".to_string() };
+                } else {
+                    self.toast("Select 2 or more items for bulk rename", ToastKind::Info);
+                }
+            }
+            Act::FolderSize(p) => {
+                let tx = self.tx.clone();
+                let cwd = self.cwd.clone();
+                self.toast("Calculating folder size…", ToastKind::Info);
+                std::thread::spawn(move || {
+                    let (size, _files) = engine::folder_size(&p);
+                    let mut sizes = HashMap::new();
+                    sizes.insert(p, size);
+                    let _ = tx.send(Msg::FolderSizes { cwd, sizes });
+                });
+            }
+            Act::DiskUsage => {
+                self.dialog = Dialog::DiskUsage { rows: None };
+                let tx = self.tx.clone();
+                let root = self.active_cwd();
+                std::thread::spawn(move || {
+                    let rows = engine::disk_usage_children(&root);
+                    let _ = tx.send(Msg::DiskUsage { rows });
+                });
+            }
+            Act::Tag(p, color) => {
+                if color == 0 { self.tags.remove(&p); } else { self.tags.insert(p, color); }
+                extras::save_tags(&self.tags);
+            }
+            Act::RestoreTrash(p) => {
+                let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                let tx = self.tx.clone();
+                std::thread::spawn(move || {
+                    let item = extras::trash_items().into_iter().find(|i| i.name == name);
+                    let (label, error) = match item {
+                        Some(it) => match extras::restore_trash(&it) {
+                            Ok(dest) => (format!("Restored to {}", dest.display()), None),
+                            Err(e) => ("Restore failed".into(), Some(e)),
+                        },
+                        None => ("Restore failed".into(), Some("trash info not found".into())),
+                    };
+                    let _ = tx.send(Msg::OpDone { label, error, undo: None, refresh: true });
+                });
+            }
+            Act::CopyToOtherPane | Act::MoveToOtherPane => {
+                if self.dual {
+                    let paths = self.active_selected_paths();
+                    let dest = if self.active_pane == 0 { self.pane2.cwd.clone() } else { real_dir_of(&self.cwd) };
+                    if !paths.is_empty() {
+                        self.clipboard = Some((paths, matches!(act, Act::MoveToOtherPane)));
+                        self.do_paste(dest, 0);
+                    }
+                }
+            }
+            Act::ToggleDual => self.toggle_dual(),
+            Act::QuickLook => {
+                if let Some(pos) = self.anchor.or_else(|| if self.display.is_empty() { None } else { Some(0) }) {
+                    self.quicklook = Some(pos);
+                    self.move_selection_to(pos);
+                }
+            }
+            Act::Palette => { self.palette = Some((String::new(), 0)); }
+            Act::Benchmark => {
+                self.dialog = Dialog::Benchmark { text: None };
+                let tx = self.tx.clone();
+                std::thread::spawn(move || {
+                    let text = run_benchmark();
+                    let _ = tx.send(Msg::BenchmarkDone { text });
+                });
+            }
+            Act::ToggleDefaultFm => {
+                let is_default = extras::default_fm().as_deref() == Some("astro-files.desktop");
+                match extras::set_default_fm(!is_default) {
+                    Ok(msg) => self.toast(msg, ToastKind::Ok),
+                    Err(e) => self.toast(e, ToastKind::Error),
+                }
+                self.default_fm_cache = extras::default_fm();
+            }
             Act::Drop { paths, dest, copy } => self.do_drop(paths, dest, copy),
         }
     }
 
+    fn move_selection_to(&mut self, pos: usize) {
+        if self.display.is_empty() { return; }
+        let pos = pos.min(self.display.len() - 1);
+        self.anchor = Some(pos);
+        self.selected.clear();
+        self.selected.insert(self.entries[self.display[pos]].path.clone());
+        self.scroll_target = Some(pos);
+        self.refresh_sel_stats();
+        self.update_preview();
+    }
     fn move_selection(&mut self, delta: isize) {
         if self.display.is_empty() {
             return;
@@ -2437,13 +3011,41 @@ impl App {
             return;
         }
         if ctrl && pressed(egui::Key::P) {
+            self.palette = Some((String::new(), 0));
+            return;
+        }
+        if ctrl && shift && pressed(egui::Key::V) {
             self.settings.preview = !self.settings.preview;
             save_settings(&self.settings);
             self.update_preview();
             return;
         }
+        if pressed(egui::Key::F3) || (ctrl && shift && pressed(egui::Key::D)) {
+            self.toggle_dual();
+            return;
+        }
+        if self.dual && (pressed(egui::Key::F6) || (!typing && pressed(egui::Key::Tab))) {
+            self.active_pane = 1 - self.active_pane;
+            return;
+        }
+        if ctrl && shift && pressed(egui::Key::C) {
+            push(Act::CopyToOtherPane);
+            return;
+        }
+        if ctrl && shift && pressed(egui::Key::M) {
+            push(Act::MoveToOtherPane);
+            return;
+        }
+        if ctrl && (pressed(egui::Key::Y) || (shift && pressed(egui::Key::Z))) {
+            push(Act::Redo);
+            return;
+        }
         if pressed(egui::Key::Escape) {
-            if self.path_editing {
+            if self.palette.is_some() {
+                self.palette = None;
+            } else if self.quicklook.is_some() {
+                self.quicklook = None;
+            } else if self.path_editing {
                 self.path_editing = false;
             } else if self.searching || self.loading {
                 self.next_gen();
@@ -2459,7 +3061,25 @@ impl App {
             }
             return;
         }
+        if self.quicklook.is_some() && !typing {
+            if pressed(egui::Key::ArrowRight) || pressed(egui::Key::ArrowDown) {
+                let next = (self.quicklook.unwrap_or(0) + 1).min(self.display.len().saturating_sub(1));
+                self.quicklook = Some(next);
+                self.move_selection_to(next);
+            } else if pressed(egui::Key::ArrowLeft) || pressed(egui::Key::ArrowUp) {
+                let next = self.quicklook.unwrap_or(0).saturating_sub(1);
+                self.quicklook = Some(next);
+                self.move_selection_to(next);
+            } else if pressed(egui::Key::Space) {
+                self.quicklook = None;
+            }
+            return;
+        }
         if typing {
+            return;
+        }
+        if pressed(egui::Key::Space) && !self.selected.is_empty() {
+            push(Act::QuickLook);
             return;
         }
         if alt && pressed(egui::Key::ArrowLeft) {
@@ -2526,7 +3146,9 @@ impl App {
                 .collect()
         });
         for t in texts {
-            if t == "?" {
+            if t == " " {
+                // Space is Quick Look, not type-to-jump.
+            } else if t == "?" {
                 push(Act::Help);
             } else if !ctrl && !alt && t.chars().all(|c| !c.is_control()) {
                 if self.type_buffer_at.elapsed() > Duration::from_millis(900) {
@@ -2601,6 +3223,47 @@ impl App {
             push(Act::Terminal);
             ui.close_menu();
         }
+        ui.separator();
+        if ui.button("Open containing folder").clicked() {
+            push(Act::OpenContaining(entry.path.clone()));
+            ui.close_menu();
+        }
+        if archive::is_archive(&entry.path) && ui.button("Extract here").clicked() {
+            push(Act::ExtractHere(entry.path.clone()));
+            ui.close_menu();
+        }
+        if !archive::is_archive(&entry.path) && ui.button("Compress to .zip").clicked() {
+            push(Act::CompressZip);
+            ui.close_menu();
+        }
+        if ui.button("Bulk rename…").clicked() {
+            push(Act::BulkRename);
+            ui.close_menu();
+        }
+        if entry.is_dir && ui.button("Calculate folder size").clicked() {
+            push(Act::FolderSize(entry.path.clone()));
+            ui.close_menu();
+        }
+        if ui.button("Restore from Trash").clicked() {
+            push(Act::RestoreTrash(entry.path.clone()));
+            ui.close_menu();
+        }
+        ui.menu_button("Colour tag", |ui| {
+            for (code, label, _) in extras::TAG_COLORS {
+                if ui.button(label).clicked() {
+                    push(Act::Tag(entry.path.clone(), code));
+                    ui.close_menu();
+                }
+            }
+            if ui.button("Clear tag").clicked() {
+                push(Act::Tag(entry.path.clone(), 0));
+                ui.close_menu();
+            }
+        });
+        if ui.button("Quick Look\tSpace").clicked() {
+            push(Act::QuickLook);
+            ui.close_menu();
+        }
         if ui.button("Properties").clicked() {
             push(Act::Properties(entry_idx));
             ui.close_menu();
@@ -2632,6 +3295,23 @@ impl App {
         }
         if ui.button("Select all\tCtrl+A").clicked() {
             push(Act::SelectAll);
+            ui.close_menu();
+        }
+        ui.separator();
+        if ui.button("Disk usage here…").clicked() {
+            push(Act::DiskUsage);
+            ui.close_menu();
+        }
+        if ui.button("Dual pane\tF3").clicked() {
+            push(Act::ToggleDual);
+            ui.close_menu();
+        }
+        if ui.button("Command palette\tCtrl+P").clicked() {
+            push(Act::Palette);
+            ui.close_menu();
+        }
+        if ui.button("Speed test…").clicked() {
+            push(Act::Benchmark);
             ui.close_menu();
         }
     }
@@ -2862,6 +3542,17 @@ impl eframe::App for App {
         }
         self.poll_messages(ctx);
         self.maybe_watch(ctx);
+        // As-you-type instant search (debounced 120 ms).
+        if let Some(at) = self.filter_changed_at {
+            if at.elapsed() > Duration::from_millis(120) {
+                self.filter_changed_at = None;
+                if self.filter_text.trim().chars().count() >= 2 {
+                    self.start_search();
+                }
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(30));
+            }
+        }
         if self.loading {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
@@ -2931,6 +3622,9 @@ impl eframe::App for App {
                     let mut close_idx: Option<usize> = None;
                     for (i, label) in tab_labels.iter().enumerate() {
                         let active = i == self.active_tab;
+                        let label = if self.tabs.get(i).map(|t| self.pinned.contains(&t.cwd)).unwrap_or(false) {
+                            format!("📌 {label}")
+                        } else { label.clone() };
                         let fill = if active { pal.panel } else { pal.surface };
                         let resp = egui::Frame::none()
                             .fill(fill)
@@ -2959,7 +3653,14 @@ impl eframe::App for App {
                                     if r.clicked() {
                                         switch_to = Some(i);
                                     }
-                                    if self.tabs.len() > 1 {
+                                    if r.secondary_clicked() {
+                                        if let Some(t) = self.tabs.get(i) {
+                                            let cwd = t.cwd.clone();
+                                            if !self.pinned.remove(&cwd) { self.pinned.insert(cwd); }
+                                            self.save_session_now();
+                                        }
+                                    }
+                                    if self.tabs.len() > 1 && !self.tabs.get(i).map(|t| self.pinned.contains(&t.cwd)).unwrap_or(false) {
                                         let x = ui.add(
                                             egui::Label::new(
                                                 egui::RichText::new("×")
@@ -3027,132 +3728,119 @@ impl eframe::App for App {
                     }
                     ui.add_space(6.0);
 
-                    // Breadcrumbs / path editor (flexible width)
-                    let reserved = 592.0;
-                    let crumb_w = (ui.available_width() - reserved).max(160.0);
-                    if self.path_editing {
-                        let resp = ui.add_sized(
-                            [crumb_w, 34.0],
-                            egui::TextEdit::singleline(&mut self.path_text)
-                                .id(egui::Id::new("path_edit"))
-                                .hint_text("Type a path, Enter to go (supports ~)")
-                                .vertical_align(egui::Align::Center),
+                    // Address bar: ONE fixed 34px rect; breadcrumb and text
+                    // edit swap inside it, pencil inside the right edge.
+                    // No layout shift, text vertically centred.
+                    let reserved = 548.0;
+                    let crumb_w = (ui.available_width() - reserved).max(180.0);
+                    {
+                        let (bar_rect, _) = ui.allocate_exact_size(egui::vec2(crumb_w, 34.0), egui::Sense::hover());
+                        ui.painter().rect_filled(bar_rect, egui::Rounding::same(10.0), pal.bg);
+                        ui.painter().rect_stroke(bar_rect, egui::Rounding::same(10.0), egui::Stroke::new(1.0_f32, pal.border));
+                        let inner = bar_rect.shrink2(egui::vec2(6.0, 2.0));
+                        let pencil_rect = egui::Rect::from_min_size(
+                            egui::pos2(bar_rect.right() - 34.0, bar_rect.top() + 1.0),
+                            egui::vec2(32.0, 32.0),
                         );
-                        if self.focus_path {
-                            resp.request_focus();
-                            self.focus_path = false;
-                        }
-                        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                            let p = expand_tilde(self.path_text.trim());
-                            self.path_editing = false;
-                            acts.borrow_mut().push(Act::Navigate(p));
-                        }
-                    } else {
-                        egui::Frame::none()
-                            .fill(pal.bg)
-                            .stroke(egui::Stroke::new(1.0_f32, pal.border))
-                            .rounding(egui::Rounding::same(10.0))
-                            .inner_margin(egui::Margin::symmetric(6.0, 2.0))
-                            .show(ui, |ui| {
-                                ui.set_width(crumb_w);
-                                egui::ScrollArea::horizontal()
-                                    .id_salt("crumbs")
-                                    .scroll_bar_visibility(
-                                        egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
-                                    )
-                                    .show(ui, |ui| {
-                                        ui.horizontal_centered(|ui| {
-                                            ui.spacing_mut().item_spacing.x = 2.0;
-                                            let home = home_dir();
-                                            let mut crumbs: Vec<(String, PathBuf)> = Vec::new();
-                                            if self.cwd == home
-                                                || self.cwd.starts_with(&home)
-                                            {
-                                                crumbs.push(("Home".to_string(), home.clone()));
-                                                let mut acc = home.clone();
-                                                if let Ok(rel) = self.cwd.strip_prefix(&home) {
-                                                    for comp in rel.components() {
-                                                        acc.push(comp.as_os_str());
-                                                        crumbs.push((
-                                                            comp.as_os_str()
-                                                                .to_string_lossy()
-                                                                .into_owned(),
-                                                            acc.clone(),
-                                                        ));
-                                                    }
-                                                }
-                                            } else {
-                                                let mut acc = PathBuf::new();
-                                                for comp in self.cwd.components() {
-                                                    acc.push(comp.as_os_str());
-                                                    let label = comp
-                                                        .as_os_str()
-                                                        .to_string_lossy()
-                                                        .into_owned();
-                                                    crumbs.push((
-                                                        if label == "/" {
-                                                            "/".to_string()
-                                                        } else {
-                                                            label
-                                                        },
-                                                        acc.clone(),
-                                                    ));
-                                                }
+                        let content_rect = egui::Rect::from_min_max(inner.min, egui::pos2(pencil_rect.left() - 2.0, inner.bottom()));
+                        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(content_rect).layout(egui::Layout::left_to_right(egui::Align::Center)));
+                        if self.path_editing {
+                            let resp = child.add_sized(
+                                content_rect.size(),
+                                egui::TextEdit::singleline(&mut self.path_text)
+                                    .id(egui::Id::new("path_edit"))
+                                    .frame(false)
+                                    .hint_text("Type a path, Enter to go (supports ~)")
+                                    .vertical_align(egui::Align::Center),
+                            );
+                            if self.focus_path {
+                                resp.request_focus();
+                                self.focus_path = false;
+                            }
+                            if resp.lost_focus() && child.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                let p = expand_tilde(self.path_text.trim());
+                                self.path_editing = false;
+                                acts.borrow_mut().push(Act::Navigate(p));
+                            }
+                        } else {
+                            // Breadcrumbs (archive-aware)
+                            let mut crumbs: Vec<(String, PathBuf)> = Vec::new();
+                            if let Some((archive_path, inner_path)) = parse_archive_loc(&self.cwd) {
+                                if let Some(parent) = archive_path.parent() {
+                                    crumbs.push((parent.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "/".into()), parent.to_path_buf()));
+                                }
+                                crumbs.push((format!("📦 {}", archive_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()), archive_loc(&archive_path, "")));
+                                if !inner_path.is_empty() {
+                                    let mut acc = String::new();
+                                    for comp in inner_path.split('/') {
+                                        if !acc.is_empty() { acc.push('/'); }
+                                        acc.push_str(comp);
+                                        crumbs.push((comp.to_string(), archive_loc(&archive_path, &acc)));
+                                    }
+                                }
+                            } else {
+                                let home = home_dir();
+                                if self.cwd == home || self.cwd.starts_with(&home) {
+                                    crumbs.push(("Home".to_string(), home.clone()));
+                                    let mut acc = home.clone();
+                                    if let Ok(rel) = self.cwd.strip_prefix(&home) {
+                                        for comp in rel.components() {
+                                            acc.push(comp.as_os_str());
+                                            crumbs.push((comp.as_os_str().to_string_lossy().into_owned(), acc.clone()));
+                                        }
+                                    }
+                                } else {
+                                    let mut acc = PathBuf::new();
+                                    for comp in self.cwd.components() {
+                                        acc.push(comp.as_os_str());
+                                        let label = comp.as_os_str().to_string_lossy().into_owned();
+                                        crumbs.push((label, acc.clone()));
+                                    }
+                                }
+                            }
+                            egui::ScrollArea::horizontal()
+                                .id_salt("crumbs")
+                                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                                .show(&mut child, |ui| {
+                                    ui.horizontal_centered(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 2.0;
+                                        let last = crumbs.len().saturating_sub(1);
+                                        for (i, (label, path)) in crumbs.into_iter().enumerate() {
+                                            if i > 0 {
+                                                ui.label(egui::RichText::new("›").color(pal.faint));
                                             }
-                                            let last = crumbs.len().saturating_sub(1);
-                                            for (i, (label, path)) in
-                                                crumbs.into_iter().enumerate()
-                                            {
-                                                if i > 0 {
-                                                    ui.label(
-                                                        egui::RichText::new("›")
-                                                            .color(pal.faint),
-                                                    );
-                                                }
-                                                let is_last = i == last;
-                                                let btn = egui::Button::new(
-                                                    egui::RichText::new(&label)
-                                                        .size(13.0)
-                                                        .color(if is_last {
-                                                            pal.text
-                                                        } else {
-                                                            pal.muted
-                                                        })
-                                                        .strong(),
-                                                )
-                                                .fill(if is_last {
-                                                    pal.selected
-                                                } else {
-                                                    egui::Color32::TRANSPARENT
-                                                })
-                                                .stroke(egui::Stroke::NONE)
-                                                .rounding(egui::Rounding::same(7.0))
-                                                .min_size(egui::vec2(0.0, 30.0));
-                                                let resp = ui.add(btn);
-                                                // Drop files onto a breadcrumb to move them there.
-                                                if let Some(payload) =
-                                                    resp.dnd_release_payload::<DragPayload>()
-                                                {
-                                                    acts.borrow_mut().push(Act::Drop {
-                                                        paths: payload.paths.clone(),
-                                                        dest: path.clone(),
-                                                        copy: ui.input(|inp| {
-                                                            inp.modifiers.ctrl
-                                                        }),
-                                                    });
-                                                }
-                                                if resp.clicked() && !is_last {
-                                                    acts.borrow_mut()
-                                                        .push(Act::Navigate(path));
-                                                }
+                                            let is_last = i == last;
+                                            let btn = egui::Button::new(
+                                                egui::RichText::new(&label).size(13.0)
+                                                    .color(if is_last { pal.text } else { pal.muted }).strong(),
+                                            )
+                                            .fill(if is_last { pal.selected } else { egui::Color32::TRANSPARENT })
+                                            .stroke(egui::Stroke::NONE)
+                                            .rounding(egui::Rounding::same(7.0))
+                                            .min_size(egui::vec2(0.0, 28.0));
+                                            let resp = ui.add(btn);
+                                            if let Some(payload) = resp.dnd_release_payload::<DragPayload>() {
+                                                acts.borrow_mut().push(Act::Drop {
+                                                    paths: payload.paths.clone(),
+                                                    dest: real_dir_of(&path),
+                                                    copy: ui.input(|inp| inp.modifiers.ctrl),
+                                                });
                                             }
-                                        });
+                                            if resp.clicked() && !is_last {
+                                                acts.borrow_mut().push(Act::Navigate(path));
+                                            }
+                                        }
                                     });
-                            });
-                        if toolbar_icon(ui, &pal, 8, "Edit path (Ctrl+L)", true, false).clicked() {
-                            self.path_editing = true;
-                            self.path_text = self.cwd.display().to_string();
-                            self.focus_path = true;
+                                });
+                        }
+                        // Pencil inside right edge of the same rect.
+                        let mut pencil_ui = ui.new_child(egui::UiBuilder::new().max_rect(pencil_rect).layout(egui::Layout::centered_and_justified(egui::Direction::LeftToRight)));
+                        if toolbar_icon(&mut pencil_ui, &pal, 8, "Edit path (Ctrl+L)", true, self.path_editing).clicked() {
+                            self.path_editing = !self.path_editing;
+                            if self.path_editing {
+                                self.path_text = real_dir_of(&self.cwd).display().to_string();
+                                self.focus_path = true;
+                            }
                         }
                     }
 
@@ -3161,15 +3849,24 @@ impl eframe::App for App {
                         [200.0, 34.0],
                         egui::TextEdit::singleline(&mut self.filter_text)
                             .id(egui::Id::new("filter_edit"))
-                            .hint_text("Search")
+                            .hint_text("Search files…")
                             .vertical_align(egui::Align::Center),
                     );
                     if self.focus_filter {
                         fres.request_focus();
                         self.focus_filter = false;
                     }
-                    if fres.changed() && !self.searching {
-                        self.refilter();
+                    if fres.changed() {
+                        if self.filter_text.trim().chars().count() >= 2 {
+                            self.filter_changed_at = Some(Instant::now());
+                        } else if self.searching {
+                            self.next_gen();
+                            self.searching = false;
+                            self.search_global = false;
+                            self.start_scan();
+                        } else {
+                            self.refilter();
+                        }
                     }
                     if fres.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                         self.start_search();
@@ -3219,7 +3916,7 @@ impl eframe::App for App {
                         self.settings.grid = true;
                         save_settings(&self.settings);
                     }
-                    if toolbar_icon(ui, &pal, 5, "Preview pane (Ctrl+P)", true, self.settings.preview).clicked() {
+                    if toolbar_icon(ui, &pal, 5, "Preview pane (Ctrl+Shift+V)", true, self.settings.preview).clicked() {
                         self.settings.preview = !self.settings.preview;
                         save_settings(&self.settings);
                         self.update_preview();
@@ -3244,6 +3941,43 @@ impl eframe::App for App {
                         if ui.checkbox(&mut self.settings.preview, "Preview pane").changed() {
                             changed = true;
                             self.update_preview();
+                        }
+                        ui.separator();
+                        ui.label(egui::RichText::new("Group by").size(11.5).color(pal.faint));
+                        for (v, label) in [(0u8, "No grouping"), (1, "Type"), (2, "Date")] {
+                            if ui.selectable_label(self.settings.group == v, label).clicked() {
+                                self.settings.group = v;
+                                changed = true;
+                                self.resort_and_refilter();
+                                ui.close_menu();
+                            }
+                        }
+                        ui.separator();
+                        if ui.checkbox(&mut self.dual, "Dual pane (F3)").changed() {
+                            let want = self.dual;
+                            self.dual = !want;
+                            self.toggle_dual();
+                        }
+                        let is_default_fm = extras::default_fm().as_deref() == Some("astro-files.desktop");
+                        if ui.button(if is_default_fm { "✓ Default file manager (click to restore previous)" } else { "Make Astro the default file manager" }).clicked() {
+                            acts.borrow_mut().push(Act::ToggleDefaultFm);
+                            ui.close_menu();
+                        }
+                        if ui.button("Disk usage here…").clicked() {
+                            acts.borrow_mut().push(Act::DiskUsage);
+                            ui.close_menu();
+                        }
+                        if ui.button("Bulk rename selected…").clicked() {
+                            acts.borrow_mut().push(Act::BulkRename);
+                            ui.close_menu();
+                        }
+                        if ui.button("Command palette (Ctrl+P)").clicked() {
+                            acts.borrow_mut().push(Act::Palette);
+                            ui.close_menu();
+                        }
+                        if ui.button("Speed test…").clicked() {
+                            acts.borrow_mut().push(Act::Benchmark);
+                            ui.close_menu();
                         }
                         ui.separator();
                         if ui.button("Keyboard shortcuts").clicked() {
@@ -3323,16 +4057,34 @@ impl eframe::App for App {
                     if let Some(label) = &self.op_label {
                         ui.spinner();
                         ui.label(
-                            egui::RichText::new(label.clone())
+                            egui::RichText::new(truncate_to(label, 80))
                                 .size(12.5)
                                 .color(pal.muted),
                         );
+                        if let Some(ctl) = &self.op_ctl {
+                            let paused = ctl.paused.load(std::sync::atomic::Ordering::Relaxed);
+                            if ui.small_button(if paused { "Resume" } else { "Pause" }).clicked() {
+                                ctl.paused.store(!paused, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            if ui.small_button("Cancel").clicked() {
+                                ctl.cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+                                ctl.paused.store(false, std::sync::atomic::Ordering::Relaxed);
+                            }
+                        }
                     } else if !self.status.is_empty() {
                         ui.label(
                             egui::RichText::new(truncate_to(&self.status, 90))
                                 .size(12.5)
                                 .color(pal.muted),
                         );
+                    }
+                    if let Some(git) = &self.git {
+                        if !git.branch.is_empty() {
+                            ui.label(egui::RichText::new(format!("⎇ {}", git.branch)).size(12.0).color(pal.accent_soft));
+                        }
+                    }
+                    if self.index_count > 0 {
+                        ui.label(egui::RichText::new(format!("index {} files", self.index_count)).size(11.5).color(pal.faint));
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         egui::Frame::none()
@@ -3404,6 +4156,24 @@ impl eframe::App for App {
                 let places = self.places.clone();
                 for (label, glyph, path) in places {
                     self.sidebar_row(ui, &pal, glyph, &label, path, &acts);
+                }
+                if !self.bookmarks.is_empty() {
+                    ui.add_space(10.0);
+                    ui.label(egui::RichText::new("BOOKMARKS").size(10.5).color(pal.faint).strong());
+                    ui.add_space(4.0);
+                    let bookmarks = self.bookmarks.clone();
+                    for (label, path) in bookmarks {
+                        self.sidebar_row(ui, &pal, "🔖", &label, path, &acts);
+                    }
+                }
+                if !self.mounts_list.is_empty() {
+                    ui.add_space(10.0);
+                    ui.label(egui::RichText::new("DEVICES").size(10.5).color(pal.faint).strong());
+                    ui.add_space(4.0);
+                    let mounts = self.mounts_list.clone();
+                    for (label, path) in mounts {
+                        self.sidebar_row(ui, &pal, "💾", &label, path, &acts);
+                    }
                 }
                 ui.add_space(10.0);
                 ui.label(
@@ -3523,8 +4293,29 @@ impl eframe::App for App {
                     }),
             )
             .show(ctx, |ui| {
-                self.main_pane(ui, &pal, &acts);
+                if self.dual {
+                    let total_w = ui.available_width();
+                    let half = (total_w - 8.0) / 2.0;
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.allocate_ui_with_layout(egui::vec2(half, ui.available_height()), egui::Layout::top_down(egui::Align::Min), |ui| {
+                            if self.active_pane == 0 {
+                                let r = ui.available_rect_before_wrap();
+                                ui.painter().rect_stroke(r, 10.0, egui::Stroke::new(1.0_f32, pal.accent));
+                            }
+                            self.main_pane(ui, &pal, &acts);
+                        });
+                        ui.allocate_ui_with_layout(egui::vec2(half, ui.available_height()), egui::Layout::top_down(egui::Align::Min), |ui| {
+                            self.pane2_ui(ui, &pal, &acts);
+                        });
+                    });
+                } else {
+                    self.main_pane(ui, &pal, &acts);
+                }
             });
+
+        self.palette_ui(ctx, &pal, &acts);
+        self.quicklook_ui(ctx, &pal);
 
         // ---- Toasts -------------------------------------------------------
         if !self.toasts.is_empty() {
@@ -3616,6 +4407,248 @@ impl eframe::App for App {
 }
 
 impl App {
+    fn pane2_ui(&mut self, ui: &mut egui::Ui, pal: &Pal, acts: &std::cell::RefCell<Vec<Act>>) {
+        let active = self.active_pane == 1;
+        let rect = ui.available_rect_before_wrap();
+        if active {
+            ui.painter().rect_stroke(rect, 10.0, egui::Stroke::new(1.0_f32, pal.accent));
+        }
+        // Header: path + small actions
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if chevron_button(ui, pal, 0, "Back", !self.pane2.back.is_empty()).clicked() {
+                if let Some(prev) = self.pane2.back.pop() {
+                    self.pane2.forward.push(self.pane2.cwd.clone());
+                    self.pane2.cwd = prev;
+                    self.pane2.selected.clear();
+                    self.scan_pane2();
+                }
+            }
+            if chevron_button(ui, pal, 2, "Up", self.pane2.cwd.parent().is_some()).clicked() {
+                if let Some(parent) = self.pane2.cwd.parent().map(|p| p.to_path_buf()) {
+                    self.navigate_pane2(parent);
+                }
+            }
+            let label = truncate_to(&self.pane2.cwd.display().to_string(), 44);
+            let resp = ui.add(egui::Label::new(egui::RichText::new(label).size(12.5).color(if active { pal.text } else { pal.muted }).strong()).sense(egui::Sense::click()));
+            if resp.clicked() { self.active_pane = 1; }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if icon_button(ui, pal, "⇥", "Move selected here from other pane (Ctrl+Shift+M)", true).clicked() {
+                    self.active_pane = 0;
+                    acts.borrow_mut().push(Act::MoveToOtherPane);
+                }
+                if icon_button(ui, pal, "⧉", "Copy selected here from other pane (Ctrl+Shift+C)", true).clicked() {
+                    self.active_pane = 0;
+                    acts.borrow_mut().push(Act::CopyToOtherPane);
+                }
+            });
+        });
+        ui.separator();
+        if self.pane2.loading && self.pane2.entries.is_empty() {
+            ui.label(egui::RichText::new("Loading…").color(pal.muted));
+            return;
+        }
+        let row_h = if self.settings.compact { 34.0 } else { 44.0 };
+        let total = self.pane2.entries.len();
+        let entries = self.pane2.entries.clone();
+        let mut clicked: Option<(usize, bool)> = None; // (index, double)
+        egui::ScrollArea::vertical().id_salt("pane2").auto_shrink([false, false])
+            .show_rows(ui, row_h, total, |ui, range| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                for i in range {
+                    let e = &entries[i];
+                    let (r, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), row_h - 2.0), egui::Sense::click_and_drag());
+                    let is_sel = self.pane2.selected.contains(&e.path);
+                    if is_sel {
+                        ui.painter().rect_filled(r, 9.0, pal.selected);
+                        ui.painter().rect_stroke(r, 9.0, egui::Stroke::new(1.0_f32, pal.accent));
+                    } else if resp.hovered() {
+                        ui.painter().rect_filled(r, 9.0, pal.hover);
+                    }
+                    let badge = egui::Rect::from_min_size(egui::pos2(r.left() + 8.0, r.center().y - 15.0), egui::vec2(30.0, 30.0));
+                    draw_badge(ui.painter(), badge, e.cat, self.settings.dark);
+                    ui.painter().text(egui::pos2(r.left() + 48.0, r.center().y), egui::Align2::LEFT_CENTER,
+                        truncate_to(&e.name, 42), egui::FontId::proportional(13.5), pal.text);
+                    ui.painter().text(egui::pos2(r.right() - 10.0, r.center().y), egui::Align2::RIGHT_CENTER,
+                        &e.size_text, egui::FontId::proportional(12.0), pal.muted);
+                    let drag_paths = if is_sel {
+                        entries.iter().filter(|x| self.pane2.selected.contains(&x.path)).map(|x| x.path.clone()).collect()
+                    } else { vec![e.path.clone()] };
+                    resp.dnd_set_drag_payload(DragPayload { paths: drag_paths });
+                    if resp.double_clicked() { clicked = Some((i, true)); }
+                    else if resp.clicked() { clicked = Some((i, false)); }
+                }
+            });
+        if let Some((i, double)) = clicked {
+            self.active_pane = 1;
+            let e = self.pane2.entries[i].clone();
+            let ctrl = ui.input(|inp| inp.modifiers.ctrl);
+            if double {
+                if e.is_dir { self.navigate_pane2(e.path); }
+                else if archive::is_archive(&e.path) { self.active_pane = 0; self.navigate(archive_loc(&e.path, ""), true); }
+                else { open_with_default(&e.path); }
+            } else {
+                if !ctrl { self.pane2.selected.clear(); }
+                if !self.pane2.selected.remove(&e.path) { self.pane2.selected.insert(e.path); }
+                self.pane2.anchor = Some(i);
+            }
+        }
+    }
+
+    fn palette_ui(&mut self, ctx: &egui::Context, pal: &Pal, acts: &std::cell::RefCell<Vec<Act>>) {
+        let Some((mut query, mut sel)) = self.palette.clone() else { return };
+        let commands: Vec<(&str, &str)> = vec![
+            ("New folder", "new-folder"), ("New file", "new-file"),
+            ("Copy", "copy"), ("Cut", "cut"), ("Paste", "paste"),
+            ("Rename / bulk rename", "rename"), ("Bulk rename selected", "bulk"),
+            ("Move to Trash", "trash"), ("Undo", "undo"), ("Redo", "redo"),
+            ("Toggle dual pane (F3)", "dual"), ("Copy to other pane", "copy-other"),
+            ("Move to other pane", "move-other"), ("Quick Look (Space)", "quicklook"),
+            ("Disk usage here", "disk"), ("Compress to .zip", "zip"),
+            ("Open terminal here", "terminal"), ("Refresh", "refresh"),
+            ("Select all", "select-all"), ("Toggle hidden files", "hidden"),
+            ("Toggle preview pane", "preview"), ("List view", "list"), ("Grid view", "grid"),
+            ("Group by type", "group-type"), ("Group by date", "group-date"), ("No grouping", "group-none"),
+            ("Make Astro default file manager / restore", "default-fm"),
+            ("Speed test", "benchmark"), ("Keyboard shortcuts", "help"),
+            ("Go home", "home"), ("Go Downloads", "downloads"), ("Go Documents", "documents"),
+        ];
+        let q = query.to_lowercase();
+        let filtered: Vec<(&str, &str)> = commands.iter().cloned()
+            .filter(|(label, _)| q.is_empty() || label.to_lowercase().contains(&q)).collect();
+        sel = sel.min(filtered.len().saturating_sub(1));
+        let mut run: Option<&str> = None;
+        let mut close = false;
+        egui::Window::new("Command palette")
+            .title_bar(false).collapsible(false).resizable(false)
+            .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 90.0))
+            .frame(egui::Frame::none().fill(pal.panel).stroke(egui::Stroke::new(1.0_f32, pal.border))
+                .rounding(egui::Rounding::same(12.0)).inner_margin(egui::Margin::same(10.0)))
+            .show(ctx, |ui| {
+                ui.set_width(460.0);
+                let resp = ui.add_sized([460.0, 36.0], egui::TextEdit::singleline(&mut query)
+                    .hint_text("Type a command…  (Esc to close)").vertical_align(egui::Align::Center));
+                resp.request_focus();
+                if ui.input(|i| i.key_pressed(egui::Key::ArrowDown)) { sel = (sel + 1).min(filtered.len().saturating_sub(1)); }
+                if ui.input(|i| i.key_pressed(egui::Key::ArrowUp)) { sel = sel.saturating_sub(1); }
+                if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    if let Some((_, id)) = filtered.get(sel) { run = Some(id); }
+                }
+                ui.add_space(6.0);
+                egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                    for (i, (label, id)) in filtered.iter().enumerate() {
+                        let (r, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 32.0), egui::Sense::click());
+                        if i == sel { ui.painter().rect_filled(r, 8.0, pal.selected); }
+                        else if resp.hovered() { ui.painter().rect_filled(r, 8.0, pal.hover); }
+                        ui.painter().text(egui::pos2(r.left() + 10.0, r.center().y), egui::Align2::LEFT_CENTER,
+                            *label, egui::FontId::proportional(13.5), pal.text);
+                        if resp.clicked() { run = Some(id); }
+                    }
+                    if filtered.is_empty() {
+                        ui.label(egui::RichText::new("No matching command").color(pal.muted));
+                    }
+                });
+            });
+        if let Some(id) = run {
+            close = true;
+            match id {
+                "new-folder" => acts.borrow_mut().push(Act::NewFolder),
+                "new-file" => acts.borrow_mut().push(Act::NewFile),
+                "copy" => acts.borrow_mut().push(Act::Copy),
+                "cut" => acts.borrow_mut().push(Act::Cut),
+                "paste" => acts.borrow_mut().push(Act::Paste),
+                "rename" => acts.borrow_mut().push(Act::Rename),
+                "bulk" => acts.borrow_mut().push(Act::BulkRename),
+                "trash" => acts.borrow_mut().push(Act::Trash),
+                "undo" => acts.borrow_mut().push(Act::Undo),
+                "redo" => acts.borrow_mut().push(Act::Redo),
+                "dual" => acts.borrow_mut().push(Act::ToggleDual),
+                "copy-other" => acts.borrow_mut().push(Act::CopyToOtherPane),
+                "move-other" => acts.borrow_mut().push(Act::MoveToOtherPane),
+                "quicklook" => acts.borrow_mut().push(Act::QuickLook),
+                "disk" => acts.borrow_mut().push(Act::DiskUsage),
+                "zip" => acts.borrow_mut().push(Act::CompressZip),
+                "terminal" => acts.borrow_mut().push(Act::Terminal),
+                "refresh" => acts.borrow_mut().push(Act::Refresh),
+                "select-all" => acts.borrow_mut().push(Act::SelectAll),
+                "hidden" => { self.settings.hidden = !self.settings.hidden; save_settings(&self.settings); self.refilter(); }
+                "preview" => { self.settings.preview = !self.settings.preview; save_settings(&self.settings); self.update_preview(); }
+                "list" => { self.settings.grid = false; save_settings(&self.settings); }
+                "grid" => { self.settings.grid = true; save_settings(&self.settings); }
+                "group-type" => { self.settings.group = 1; save_settings(&self.settings); self.resort_and_refilter(); }
+                "group-date" => { self.settings.group = 2; save_settings(&self.settings); self.resort_and_refilter(); }
+                "group-none" => { self.settings.group = 0; save_settings(&self.settings); self.resort_and_refilter(); }
+                "default-fm" => acts.borrow_mut().push(Act::ToggleDefaultFm),
+                "benchmark" => acts.borrow_mut().push(Act::Benchmark),
+                "help" => acts.borrow_mut().push(Act::Help),
+                "home" => acts.borrow_mut().push(Act::Navigate(home_dir())),
+                "downloads" => acts.borrow_mut().push(Act::Navigate(home_dir().join("Downloads"))),
+                "documents" => acts.borrow_mut().push(Act::Navigate(home_dir().join("Documents"))),
+                _ => {}
+            }
+        }
+        self.palette = if close { None } else { Some((query, sel)) };
+    }
+
+    fn quicklook_ui(&mut self, ctx: &egui::Context, pal: &Pal) {
+        let Some(pos) = self.quicklook else { return };
+        let Some(&ei) = self.display.get(pos) else { self.quicklook = None; return };
+        let e = self.entries[ei].clone();
+        let mut close = false;
+        let pv_tex = self.preview.as_ref().filter(|p| p.path == e.path).and_then(|p| p.tex.clone());
+        let pv_text = self.preview.as_ref().filter(|p| p.path == e.path).and_then(|p| p.text.clone());
+        egui::Window::new("Quick Look")
+            .title_bar(false).collapsible(false).resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .frame(egui::Frame::none().fill(pal.panel).stroke(egui::Stroke::new(1.0_f32, pal.border))
+                .rounding(egui::Rounding::same(14.0)).inner_margin(egui::Margin::same(16.0)))
+            .show(ctx, |ui| {
+                ui.set_width(640.0);
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(truncate_to(&e.name, 56)).strong().size(16.0).color(pal.text));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if icon_button(ui, pal, "×", "Close (Esc)", true).clicked() { close = true; }
+                        ui.label(egui::RichText::new(format!("{} / {}", pos + 1, self.display.len())).size(12.0).color(pal.faint));
+                    });
+                });
+                ui.label(egui::RichText::new(format!("{} · {} · {}", e.kind, e.size_text, e.mod_text)).size(12.5).color(pal.muted));
+                ui.add_space(10.0);
+                if let Some(tex) = pv_tex {
+                    let size = tex.size_vec2();
+                    let scale = (608.0 / size.x).min(420.0 / size.y).min(2.0);
+                    ui.vertical_centered(|ui| {
+                        ui.add(egui::Image::new(&tex).fit_to_exact_size(size * scale).rounding(egui::Rounding::same(10.0)));
+                    });
+                } else if archive::is_archive(&e.path) {
+                    match archive::list_archive(&e.path) {
+                        Ok(list) => {
+                            egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                                for item in list.iter().take(300) {
+                                    ui.label(egui::RichText::new(format!("{}  {}", if item.is_dir { "📁" } else { "📄" }, item.inner)).monospace().size(12.0).color(pal.muted));
+                                }
+                                if list.len() > 300 { ui.label(format!("… and {} more", list.len() - 300)); }
+                            });
+                        }
+                        Err(err) => { ui.label(egui::RichText::new(err).color(pal.danger)); }
+                    }
+                } else if let Some(text) = pv_text {
+                    egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
+                        ui.label(egui::RichText::new(truncate_to(&text, 8000)).monospace().size(12.0).color(pal.muted));
+                    });
+                } else {
+                    ui.vertical_centered(|ui| {
+                        let (r, _) = ui.allocate_exact_size(egui::vec2(96.0, 96.0), egui::Sense::hover());
+                        draw_badge(ui.painter(), r, e.cat, self.settings.dark);
+                        ui.add_space(8.0);
+                        ui.label(egui::RichText::new(if e.is_dir { "Folder — Enter to open" } else { "No preview available — Enter to open" }).color(pal.muted));
+                    });
+                }
+                ui.add_space(8.0);
+                ui.label(egui::RichText::new("← → navigate · Space/Esc close").size(11.5).color(pal.faint));
+            });
+        if close { self.quicklook = None; }
+    }
+
     fn sidebar_row(
         &mut self,
         ui: &mut egui::Ui,
@@ -3682,7 +4715,7 @@ impl App {
                     .strong(),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if icon_button(ui, pal, "×", "Hide preview (Ctrl+P)", true).clicked() {
+                if icon_button(ui, pal, "×", "Hide preview (Ctrl+Shift+V)", true).clicked() {
                     self.settings.preview = false;
                     save_settings(&self.settings);
                 }
@@ -4102,9 +5135,35 @@ impl App {
                 Some((paths, true)) => paths.iter().cloned().collect(),
                 _ => HashSet::new(),
             };
-            scroll.show_rows(ui, row_h, total, |ui, range| {
+            // Group headers (type/date) as extra rows when grouping is on.
+            #[derive(Clone)]
+            enum RowKind { Header(String), Item(usize) }
+            let rows: Vec<RowKind> = if self.settings.group != 0 && !self.searching {
+                let mut v = Vec::new();
+                let mut last = String::new();
+                for (pos, &ei) in self.display.iter().enumerate() {
+                    let e = &self.entries[ei];
+                    let g = if self.settings.group == 1 { extras::group_label(e.cat, e.is_dir) } else { extras::date_group(e.modified) }.to_string();
+                    if g != last { v.push(RowKind::Header(g.clone())); last = g; }
+                    v.push(RowKind::Item(pos));
+                }
+                v
+            } else {
+                (0..total).map(RowKind::Item).collect()
+            };
+            let total_rows = rows.len();
+            scroll.show_rows(ui, row_h, total_rows, |ui, range| {
                 ui.spacing_mut().item_spacing.y = 2.0;
-                for display_pos in range {
+                for row_idx in range {
+                    let display_pos = match &rows[row_idx] {
+                        RowKind::Header(label) => {
+                            let (r, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), row_h - 2.0), egui::Sense::hover());
+                            ui.painter().text(egui::pos2(r.left() + 8.0, r.bottom() - 12.0), egui::Align2::LEFT_CENTER,
+                                label.to_uppercase(), egui::FontId::proportional(11.0), pal.faint);
+                            continue;
+                        }
+                        RowKind::Item(pos) => *pos,
+                    };
                     let ei = self.display[display_pos];
                     let e = self.entries[ei].clone();
                     let (rect, resp) = ui.allocate_exact_size(
@@ -4187,13 +5246,37 @@ impl App {
                     let name_x = rect.left() + 8.0 + badge_size + 10.0;
                     let max_name_chars =
                         (((name_w - badge_size - 26.0) / 7.8) as usize).max(4);
+                    let name_y = if self.searching && !compact { rect.center().y - 8.0 } else { rect.center().y };
                     painter.text(
-                        egui::pos2(name_x, rect.center().y),
+                        egui::pos2(name_x, name_y),
                         egui::Align2::LEFT_CENTER,
                         truncate_to(&e.name, max_name_chars),
                         egui::FontId::proportional(if compact { 13.0 } else { 14.0 }),
                         name_color,
                     );
+                    if self.searching && !compact {
+                        painter.text(
+                            egui::pos2(name_x, rect.center().y + 11.0),
+                            egui::Align2::LEFT_CENTER,
+                            truncate_to(&e.parent_text, max_name_chars),
+                            egui::FontId::proportional(11.0),
+                            pal.faint,
+                        );
+                    }
+                    if let Some(&code) = self.tags.get(&e.path) {
+                        if let Some((_, _, (r, g, b))) = extras::TAG_COLORS.iter().find(|(c, _, _)| *c == code) {
+                            painter.circle_filled(egui::pos2(badge.right() - 2.0, badge.top() + 2.0), 5.0, rgb(*r, *g, *b));
+                            painter.circle_stroke(egui::pos2(badge.right() - 2.0, badge.top() + 2.0), 5.0, egui::Stroke::new(1.5_f32, pal.bg));
+                        }
+                    }
+                    if let Some(git) = &self.git {
+                        if let Some(&st) = git.status.get(&e.path) {
+                            let color = match st { '?' => pal.faint, 'A' => pal.accent, 'D' => pal.danger, _ => rgb(0xd9, 0xb8, 0x3d) };
+                            let c = egui::pos2(rect.left() + name_w - 12.0, rect.center().y);
+                            painter.circle_filled(c, 7.0, egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 40));
+                            painter.text(c, egui::Align2::CENTER_CENTER, st.to_string(), egui::FontId::proportional(10.0), color);
+                        }
+                    }
                     if e.is_symlink {
                         painter.text(
                             egui::pos2(name_x + name_w - badge_size - 34.0, rect.center().y),
@@ -4465,6 +5548,10 @@ impl App {
                                                         from: path.clone(),
                                                         to: dst.clone(),
                                                     });
+                                                    if let Some(c) = self.tags.remove(&path) {
+                                                        self.tags.insert(dst.clone(), c);
+                                                        extras::save_tags(&self.tags);
+                                                    }
                                                     self.selected.clear();
                                                     self.selected.insert(dst);
                                                     self.refresh_sel_stats();
@@ -4519,7 +5606,7 @@ impl App {
                             {
                                 let name = text.trim();
                                 if !name.is_empty() && !name.contains('/') {
-                                    let target = self.cwd.join(name);
+                                    let target = self.active_cwd().join(name);
                                     match fs::create_dir(&target) {
                                         Ok(()) => {
                                             self.toast(
@@ -4578,7 +5665,7 @@ impl App {
                             {
                                 let name = text.trim();
                                 if !name.is_empty() && !name.contains('/') {
-                                    let target = self.cwd.join(name);
+                                    let target = self.active_cwd().join(name);
                                     if target.exists() {
                                         self.toast(
                                             format!("Cannot create: {name} already exists"),
@@ -4666,7 +5753,7 @@ impl App {
             Dialog::ConfirmOverwrite { conflicts, pending } => {
                 let mut open = true;
                 let mut close = false;
-                egui::Window::new("⚠ Overwrite existing files?")
+                egui::Window::new("These files already exist")
                     .collapsible(false)
                     .resizable(false)
                     .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
@@ -4703,7 +5790,17 @@ impl App {
                                 close = true;
                                 self.clipboard =
                                     Some((pending.paths.clone(), pending.cut));
-                                self.do_paste(pending.dest_dir.clone(), true);
+                                self.do_paste(pending.dest_dir.clone(), 1);
+                            }
+                            if ui.button("Keep both").clicked() {
+                                close = true;
+                                self.clipboard = Some((pending.paths.clone(), pending.cut));
+                                self.do_paste(pending.dest_dir.clone(), 3);
+                            }
+                            if ui.button("Skip existing").clicked() {
+                                close = true;
+                                self.clipboard = Some((pending.paths.clone(), pending.cut));
+                                self.do_paste(pending.dest_dir.clone(), 2);
                             }
                             if ui.button("Cancel paste").clicked() {
                                 close = true;
@@ -4768,6 +5865,128 @@ impl App {
                     self.dialog = Dialog::Properties { entry, lines };
                 }
             }
+            Dialog::BulkRename { paths, mut pattern } => {
+                let mut open = true;
+                let mut close = false;
+                egui::Window::new("Bulk rename")
+                    .collapsible(false).resizable(true)
+                    .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                    .open(&mut open)
+                    .show(ctx, |ui| {
+                        ui.set_min_width(560.0);
+                        ui.label(egui::RichText::new("Pattern: {n}  {n:03}  {name}  {ext}  {parent}").size(12.0).color(pal.muted));
+                        ui.add_space(6.0);
+                        let resp = ui.add_sized([560.0, 34.0], egui::TextEdit::singleline(&mut pattern).vertical_align(egui::Align::Center));
+                        resp.request_focus();
+                        ui.add_space(8.0);
+                        let plan = extras::bulk_rename_plan(&paths, &pattern);
+                        let has_errors = plan.iter().any(|(_, _, e)| e.is_some());
+                        egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                            for (src, dst, err) in &plan {
+                                ui.horizontal(|ui| {
+                                    ui.label(egui::RichText::new(truncate_to(&src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), 34)).size(12.5).color(pal.muted));
+                                    ui.label(egui::RichText::new("→").color(pal.faint));
+                                    ui.label(egui::RichText::new(truncate_to(&dst.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), 34)).size(12.5)
+                                        .color(if err.is_some() { pal.danger } else { pal.text }));
+                                    if let Some(e) = err {
+                                        ui.label(egui::RichText::new(e).size(11.5).color(pal.danger));
+                                    }
+                                });
+                            }
+                        });
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            let btn = egui::Button::new(egui::RichText::new(format!("Rename {} items", paths.len())).color(pal.on_accent)).fill(pal.accent);
+                            if ui.add_enabled(!has_errors, btn).clicked() {
+                                match extras::bulk_rename_execute(&plan) {
+                                    Ok(done) => {
+                                        for (a, b) in &done {
+                                            if let Some(c) = self.tags.remove(a) { self.tags.insert(b.clone(), c); }
+                                        }
+                                        extras::save_tags(&self.tags);
+                                        self.undo_stack.push(Undo::BulkRename { pairs: done });
+                                        self.toast(format!("Renamed {} items", paths.len()), ToastKind::Ok);
+                                    }
+                                    Err(e) => self.toast(format!("Bulk rename failed: {e}"), ToastKind::Error),
+                                }
+                                close = true;
+                                self.start_scan();
+                                if self.dual { self.scan_pane2(); }
+                            }
+                            if ui.button("Cancel").clicked() { close = true; }
+                            if has_errors {
+                                ui.label(egui::RichText::new("Fix collisions to continue").size(12.0).color(pal.danger));
+                            }
+                        });
+                    });
+                if open && !close {
+                    self.dialog = Dialog::BulkRename { paths, pattern };
+                }
+            }
+            Dialog::DiskUsage { rows } => {
+                let mut open = true;
+                let mut close = false;
+                egui::Window::new("Disk usage")
+                    .collapsible(false).resizable(true)
+                    .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                    .open(&mut open)
+                    .show(ctx, |ui| {
+                        ui.set_min_width(520.0);
+                        ui.label(egui::RichText::new(truncate_to(&self.active_cwd().display().to_string(), 64)).size(12.5).color(pal.muted));
+                        ui.add_space(8.0);
+                        match &rows {
+                            None => { ui.horizontal(|ui| { ui.spinner(); ui.label("Calculating folder sizes…"); }); }
+                            Some(rows) => {
+                                let max = rows.first().map(|r| r.1).unwrap_or(1).max(1);
+                                let total: u64 = rows.iter().map(|r| r.1).sum();
+                                ui.label(egui::RichText::new(format!("Total {} in {} items", human_size(total), rows.len())).size(12.5).color(pal.muted));
+                                ui.add_space(6.0);
+                                egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
+                                    for (path, size, is_dir) in rows {
+                                        ui.horizontal(|ui| {
+                                            ui.label(egui::RichText::new(if *is_dir { "📁" } else { "📄" }).size(13.0));
+                                            ui.label(egui::RichText::new(truncate_to(&path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), 36)).size(13.0));
+                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                ui.label(egui::RichText::new(human_size(*size)).size(12.5).color(pal.muted));
+                                            });
+                                        });
+                                        let (r, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 5.0), egui::Sense::hover());
+                                        ui.painter().rect_filled(r, 2.5, pal.surface2);
+                                        let mut fill = r;
+                                        fill.set_width(r.width() * (*size as f32 / max as f32));
+                                        ui.painter().rect_filled(fill, 2.5, pal.accent);
+                                        ui.add_space(4.0);
+                                    }
+                                });
+                            }
+                        }
+                        ui.add_space(8.0);
+                        if ui.button("Close").clicked() { close = true; }
+                    });
+                if open && !close {
+                    self.dialog = Dialog::DiskUsage { rows };
+                }
+            }
+            Dialog::Benchmark { text } => {
+                let mut open = true;
+                let mut close = false;
+                egui::Window::new("Speed test")
+                    .collapsible(false).resizable(false)
+                    .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                    .open(&mut open)
+                    .show(ctx, |ui| {
+                        ui.set_min_width(420.0);
+                        match &text {
+                            None => { ui.horizontal(|ui| { ui.spinner(); ui.label("Running scan / copy / search benchmarks…"); }); }
+                            Some(t) => { ui.label(egui::RichText::new(t).size(13.5)); }
+                        }
+                        ui.add_space(10.0);
+                        if ui.button("Close").clicked() { close = true; }
+                    });
+                if open && !close {
+                    self.dialog = Dialog::Benchmark { text };
+                }
+            }
             Dialog::Help => {
                 let mut open = true;
                 let mut close = false;
@@ -4779,10 +5998,16 @@ impl App {
                     .show(ctx, |ui| {
                         let rows = [
                             ("Ctrl+L", "Edit path (breadcrumbs ↔ path bar)"),
-                            ("Ctrl+F", "Filter · Enter = recursive search"),
+                            ("Ctrl+F", "Instant search (home index) · Enter = search now"),
                             ("Ctrl+T / Ctrl+W", "New tab / close tab"),
                             ("Ctrl+Tab", "Next tab"),
-                            ("Ctrl+P", "Toggle preview pane"),
+                            ("Ctrl+P", "Command palette"),
+                            ("Ctrl+Shift+V", "Toggle preview pane"),
+                            ("Space", "Quick Look (←/→ to browse)"),
+                            ("F3 / Ctrl+Shift+D", "Dual pane on/off"),
+                            ("F6 / Tab", "Switch active pane"),
+                            ("Ctrl+Shift+C / M", "Copy / move to other pane"),
+                            ("Ctrl+Y", "Redo"),
                             ("Ctrl+H", "Show / hide hidden files"),
                             ("Ctrl+C / X / V", "Copy / Cut / Paste (works with Nemo)"),
                             ("Ctrl+Z", "Undo rename / move / create"),
@@ -4839,7 +6064,7 @@ fn print_help() {
     println!(
         "Astro Files {VERSION} — an extremely fast, clean alternative file manager for Linux Mint\n\n\
 USAGE:\n    astro-files [OPTIONS] [PATH]\n\n\
-OPTIONS:\n    -h, --help            Show this help\n    -V, --version         Show version\n    --benchmark <DIR>     Scan DIR once, print item count and scan time, exit\n    --grid                Start in grid view\n    --light               Start with the light theme\n    --compact             Start with compact rows\n    --no-preview          Start with the preview pane hidden\n    --screenshot <FILE>   Render once, save a PPM screenshot to FILE, exit\n\n\
+OPTIONS:\n    -h, --help            Show this help\n    -V, --version         Show version\n    --benchmark [DIR]     Speed test: scan 20k + copy 10k small + search index/query (plus scan DIR if given), exit\n    --grid                Start in grid view\n    --light               Start with the light theme\n    --compact             Start with compact rows\n    --no-preview          Start with the preview pane hidden\n    --screenshot <FILE>   Render once, save a PPM screenshot to FILE, exit\n\n\
 PATH defaults to your home folder. A nonexistent path falls back to home\nwith a message in the status bar. Settings persist in\n~/.config/astro-files/settings.txt"
     );
 }
@@ -4858,6 +6083,7 @@ fn window_icon() -> Option<egui::IconData> {
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut start = home_dir();
+    let mut explicit_path = false;
     let mut start_note: Option<String> = None;
     let mut settings = load_settings();
     let mut screenshot: Option<PathBuf> = None;
@@ -4883,6 +6109,11 @@ fn main() -> eframe::Result<()> {
                 }
             }
             "--benchmark" => {
+                let has_dir = args.get(i + 1).map(|s| !s.starts_with('-')).unwrap_or(false);
+                if !has_dir {
+                    println!("{}", run_benchmark());
+                    return Ok(());
+                }
                 let dir = args
                     .get(i + 1)
                     .map(|s| expand_tilde(s))
@@ -4903,6 +6134,7 @@ fn main() -> eframe::Result<()> {
                             sort_ms,
                             scan_ms + sort_ms
                         );
+                        println!("{}", run_benchmark());
                     }
                     Err(e) => {
                         eprintln!("benchmark failed: {e}");
@@ -4912,6 +6144,7 @@ fn main() -> eframe::Result<()> {
                 return Ok(());
             }
             other => {
+                explicit_path = true;
                 let p = expand_tilde(other);
                 if p.is_dir() {
                     start = p;
@@ -4949,6 +6182,9 @@ fn main() -> eframe::Result<()> {
             apply_theme(&cc.egui_ctx, settings.dark);
             let mut app = App::new(start, settings, screenshot);
             app.theme_applied_dark = Some(app.settings.dark);
+            if !explicit_path {
+                app.restore_session();
+            }
             if let Some(note) = start_note {
                 app.status = note;
             }
@@ -4975,6 +6211,7 @@ mod tests {
             hidden: name.starts_with('.'),
             size_text: human_size(size),
             mod_text: String::new(),
+            parent_text: "/tmp".to_string(),
             path,
             is_dir,
             is_symlink: false,
