@@ -12,7 +12,9 @@
 mod archive;
 mod engine;
 mod extras;
+mod media;
 mod search_index;
+mod tools;
 
 use eframe::egui;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -58,21 +60,23 @@ fn rgb(r: u8, g: u8, b: u8) -> egui::Color32 {
 
 fn palette(dark: bool) -> Pal {
     if dark {
+        // v2.1 redesign: layered deep-space slate (not flat black, not purple),
+        // teal-mint accent, clearly separated sidebar / panel / surface levels.
         Pal {
-            bg: rgb(0x0d, 0x11, 0x17),
-            panel: rgb(0x12, 0x16, 0x1d),
-            sidebar: rgb(0x0f, 0x13, 0x19),
-            surface: rgb(0x17, 0x1d, 0x26),
-            surface2: rgb(0x1f, 0x28, 0x33),
-            border: rgb(0x26, 0x2f, 0x3b),
-            text: rgb(0xe8, 0xed, 0xf2),
-            muted: rgb(0x9a, 0xa7, 0xb4),
-            faint: rgb(0x66, 0x72, 0x7f),
-            accent: rgb(0x35, 0xc2, 0x6e),
-            accent_soft: rgb(0x7f, 0xd8, 0xa4),
-            on_accent: rgb(0x06, 0x1a, 0x0e),
-            hover: rgb(0x1a, 0x22, 0x2c),
-            selected: rgb(0x1d, 0x33, 0x2a),
+            bg: rgb(0x0a, 0x0f, 0x16),
+            panel: rgb(0x13, 0x1a, 0x24),
+            sidebar: rgb(0x0e, 0x15, 0x20),
+            surface: rgb(0x1b, 0x26, 0x34),
+            surface2: rgb(0x24, 0x33, 0x44),
+            border: rgb(0x2c, 0x3d, 0x50),
+            text: rgb(0xf2, 0xf6, 0xfa),
+            muted: rgb(0xa8, 0xb8, 0xc6),
+            faint: rgb(0x74, 0x86, 0x99),
+            accent: rgb(0x2d, 0xd4, 0xa7),
+            accent_soft: rgb(0x8f, 0xe8, 0xc8),
+            on_accent: rgb(0x04, 0x1f, 0x18),
+            hover: rgb(0x20, 0x2e, 0x40),
+            selected: rgb(0x14, 0x3d, 0x36),
             danger: rgb(0xff, 0x8a, 0x80),
         }
     } else {
@@ -117,35 +121,35 @@ fn apply_theme(ctx: &egui::Context, dark: bool) {
     visuals.widgets.inactive.bg_fill = p.surface;
     visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, p.border);
     visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, p.text);
-    visuals.widgets.inactive.rounding = egui::Rounding::same(8.0);
+    visuals.widgets.inactive.rounding = egui::Rounding::same(10.0);
     visuals.widgets.hovered.bg_fill = p.hover;
     visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, p.border);
     visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, p.text);
-    visuals.widgets.hovered.rounding = egui::Rounding::same(8.0);
+    visuals.widgets.hovered.rounding = egui::Rounding::same(10.0);
     visuals.widgets.hovered.expansion = 0.0;
     visuals.widgets.active.bg_fill = p.selected;
     visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0_f32, p.accent);
     visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, p.text);
-    visuals.widgets.active.rounding = egui::Rounding::same(8.0);
+    visuals.widgets.active.rounding = egui::Rounding::same(10.0);
     visuals.widgets.active.expansion = 0.0;
     visuals.widgets.open.bg_fill = p.surface;
-    visuals.widgets.open.rounding = egui::Rounding::same(8.0);
-    visuals.window_rounding = egui::Rounding::same(12.0);
-    visuals.menu_rounding = egui::Rounding::same(10.0);
+    visuals.widgets.open.rounding = egui::Rounding::same(10.0);
+    visuals.window_rounding = egui::Rounding::same(16.0);
+    visuals.menu_rounding = egui::Rounding::same(14.0);
     visuals.window_stroke = egui::Stroke::new(1.0_f32, p.border);
     ctx.set_visuals(visuals);
 
     let mut style = (*ctx.style()).clone();
-    style.spacing.item_spacing = egui::vec2(8.0, 6.0);
-    style.spacing.button_padding = egui::vec2(10.0, 6.0);
+    style.spacing.item_spacing = egui::vec2(8.0, 7.0);
+    style.spacing.button_padding = egui::vec2(11.0, 7.0);
     style.spacing.menu_margin = egui::Margin::same(8.0);
     style.spacing.window_margin = egui::Margin::same(14.0);
     style.animation_time = 0.12;
     use egui::{FontFamily, FontId, TextStyle};
     style.text_styles = [
-        (TextStyle::Heading, FontId::new(20.0, FontFamily::Proportional)),
-        (TextStyle::Body, FontId::new(14.0, FontFamily::Proportional)),
-        (TextStyle::Button, FontId::new(13.5, FontFamily::Proportional)),
+        (TextStyle::Heading, FontId::new(22.0, FontFamily::Proportional)),
+        (TextStyle::Body, FontId::new(14.5, FontFamily::Proportional)),
+        (TextStyle::Button, FontId::new(14.0, FontFamily::Proportional)),
         (TextStyle::Small, FontId::new(11.5, FontFamily::Proportional)),
         (TextStyle::Monospace, FontId::new(12.5, FontFamily::Monospace)),
     ]
@@ -394,6 +398,8 @@ enum Msg {
     ArchiveListed { gen: u64, entries: Result<Vec<archive::ArchiveEntry>, String> },
     BenchmarkDone { text: String },
     Pane2Scan { cwd: PathBuf, entries: Vec<Entry> },
+    Duplicates { groups: Vec<tools::DupGroup> },
+    Checksum { path: PathBuf, result: Result<(String, String), String> },
 }
 
 /// Cheap order-independent fingerprint of a folder's contents (names +
@@ -423,6 +429,19 @@ enum Undo {
     Created { paths: Vec<PathBuf> },
     Trash { originals: Vec<PathBuf> },
     BulkRename { pairs: Vec<(PathBuf, PathBuf)> },
+}
+
+fn undo_label(u: &Undo) -> String {
+    match u {
+        Undo::Rename { from, to } => format!("Rename {} \u{2192} {}", file_name_of(from), file_name_of(to)),
+        Undo::Move { pairs } => format!("Move {} item(s)", pairs.len()),
+        Undo::Created { paths } => format!("Create {} item(s)", paths.len()),
+        Undo::Trash { originals } => format!("Move {} item(s) to Trash", originals.len()),
+        Undo::BulkRename { pairs } => format!("Bulk rename {} item(s)", pairs.len()),
+    }
+}
+fn file_name_of(p: &Path) -> String {
+    p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string())
 }
 
 fn home_dir() -> PathBuf {
@@ -1103,6 +1122,12 @@ enum Dialog {
     BulkRename { paths: Vec<PathBuf>, pattern: String },
     DiskUsage { rows: Option<Vec<(PathBuf, u64, bool)>> },
     Benchmark { text: Option<String> },
+    Duplicates { root: PathBuf, groups: Option<Vec<tools::DupGroup>>, checked: HashSet<PathBuf> },
+    Checksum { path: PathBuf, result: Option<Result<(String, String), String>>, compare: String },
+    BatchImage { paths: Vec<PathBuf>, fmt: usize, max_dim: String },
+    Split { path: PathBuf, size_mb: String },
+    SecureDelete { paths: Vec<PathBuf> },
+    UndoHistory,
 }
 
 #[derive(Clone)]
@@ -1241,6 +1266,9 @@ struct App {
     quicklook: Option<usize>,
     pinned: HashSet<PathBuf>,
     archive_cache: Option<(PathBuf, Vec<archive::ArchiveEntry>)>,
+    recent: Vec<PathBuf>,
+    favorites: Vec<PathBuf>,
+    folder_size_requested: HashSet<PathBuf>,
     default_fm_cache: Option<String>,
     session_restored: bool,
 }
@@ -1346,6 +1374,9 @@ impl App {
             quicklook: None,
             pinned: HashSet::new(),
             archive_cache: None,
+            recent: tools::load_recent(),
+            favorites: tools::load_favorites(),
+            folder_size_requested: HashSet::new(),
             default_fm_cache: None,
             session_restored: false,
         };
@@ -1549,6 +1580,30 @@ impl App {
                     let existing: HashSet<PathBuf> =
                         self.entries.iter().map(|e| e.path.clone()).collect();
                     self.selected.retain(|p| existing.contains(p));
+                    // Always-visible folder sizes: patch from cache now,
+                    // compute missing ones in background (never blocks UI).
+                    let mut missing: Vec<PathBuf> = Vec::new();
+                    for e in &mut self.entries {
+                        if e.is_dir {
+                            if let Some(sz) = self.folder_sizes.get(&e.path) {
+                                e.size = *sz;
+                                e.size_text = human_size(*sz);
+                            } else if self.folder_size_requested.insert(e.path.clone()) {
+                                missing.push(e.path.clone());
+                            }
+                        }
+                    }
+                    if !missing.is_empty() && !self.searching {
+                        let tx = self.tx.clone();
+                        let cwd = self.cwd.clone();
+                        std::thread::spawn(move || {
+                            let mut sizes = HashMap::new();
+                            for p in missing {
+                                sizes.insert(p.clone(), media::compute_dir_size(&p));
+                            }
+                            let _ = tx.send(Msg::FolderSizes { cwd, sizes });
+                        });
+                    }
                     self.resort_and_refilter();
                     self.refresh_sel_stats();
                     self.maybe_screenshot_select();
@@ -1753,6 +1808,21 @@ impl App {
                         }
                     }
                 }
+                Msg::Duplicates { groups } => {
+                    self.op_label = None;
+                    if let Dialog::Duplicates { groups: slot, checked, .. } = &mut self.dialog {
+                        // Pre-check every copy except the first in each group.
+                        for g in &groups {
+                            for p in g.paths.iter().skip(1) { checked.insert(p.clone()); }
+                        }
+                        *slot = Some(groups);
+                    }
+                }
+                Msg::Checksum { path, result } => {
+                    if let Dialog::Checksum { path: p, result: slot, .. } = &mut self.dialog {
+                        if *p == path { *slot = Some(result); }
+                    }
+                }
                 Msg::BenchmarkDone { text } => {
                     self.dialog = Dialog::Benchmark { text: Some(text) };
                 }
@@ -1952,6 +2022,10 @@ impl App {
         self.refresh_git();
         self.start_scan();
         self.save_session_now();
+        if parse_archive_loc(&self.cwd).is_none() {
+            tools::push_recent(&self.cwd);
+            self.recent = tools::load_recent();
+        }
     }
 
     fn navigate_no_history(&mut self, path: PathBuf) {
@@ -2080,6 +2154,8 @@ impl App {
                 self.navigate(archive_loc(&e.path, ""), true);
             } else {
                 open_with_default(&e.path);
+                tools::push_recent(&e.path);
+                self.recent = tools::load_recent();
                 self.toast(format!("Opening {} …", e.name), ToastKind::Info);
             }
         }
@@ -2474,6 +2550,17 @@ impl App {
                 let img = decode_thumbnail(&path, 640);
                 let _ = tx.send(Msg::PreviewImg { path, img });
             });
+        } else if !e.is_dir && ext == "pdf" {
+            // PDF first-page preview via pdftoppm/mutool (cached PNG),
+            // graceful fallback to badge if neither tool is installed.
+            let tx = self.tx.clone();
+            let path = e.path.clone();
+            std::thread::spawn(move || {
+                let img = media::pdf_first_page_png(&path, 900)
+                    .ok()
+                    .and_then(|png| decode_thumbnail(&png, 640));
+                let _ = tx.send(Msg::PreviewImg { path, img });
+            });
         } else if !e.is_dir && is_text_ext(&ext) && e.size <= 4 * 1024 * 1024 {
             let tx = self.tx.clone();
             let path = e.path.clone();
@@ -2711,6 +2798,15 @@ enum Act {
     Palette,
     Benchmark,
     ToggleDefaultFm,
+    FindDuplicates,
+    BatchImage,
+    Checksum(PathBuf),
+    SplitFile(PathBuf),
+    JoinParts(PathBuf),
+    SecureDelete,
+    ToggleFavorite(PathBuf),
+    OpenVsCode(PathBuf),
+    UndoHistory,
 }
 
 impl App {
@@ -2942,6 +3038,72 @@ impl App {
                 }
                 self.default_fm_cache = extras::default_fm();
             }
+            Act::FindDuplicates => {
+                let root = self.active_cwd();
+                self.dialog = Dialog::Duplicates { root: root.clone(), groups: None, checked: HashSet::new() };
+                let tx = self.tx.clone();
+                self.op_label = Some("Finding duplicates\u{2026}".into());
+                std::thread::spawn(move || {
+                    let groups = tools::find_duplicates(&root, &|_| {});
+                    let _ = tx.send(Msg::Duplicates { groups });
+                });
+            }
+            Act::BatchImage => {
+                let paths: Vec<PathBuf> = self.active_selected_paths().into_iter()
+                    .filter(|p| media::ImgFormat::from_path(p).is_some()).collect();
+                if paths.is_empty() {
+                    self.toast("Select image files first", ToastKind::Info);
+                } else {
+                    self.dialog = Dialog::BatchImage { paths, fmt: 0, max_dim: "1920".to_string() };
+                }
+            }
+            Act::Checksum(p) => {
+                self.dialog = Dialog::Checksum { path: p.clone(), result: None, compare: String::new() };
+                let tx = self.tx.clone();
+                std::thread::spawn(move || {
+                    let result = tools::sha256_file(&p).and_then(|sha| tools::md5_file(&p).map(|md5| (sha, md5)));
+                    let _ = tx.send(Msg::Checksum { path: p, result });
+                });
+            }
+            Act::SplitFile(p) => {
+                self.dialog = Dialog::Split { path: p, size_mb: "100".to_string() };
+            }
+            Act::JoinParts(p) => {
+                let tx = self.tx.clone();
+                self.op_label = Some("Joining parts\u{2026}".into());
+                std::thread::spawn(move || {
+                    let r = tools::join_parts(&p);
+                    let _ = tx.send(Msg::OpDone {
+                        label: match &r { Ok(out) => format!("Joined into {}", out.display()), Err(_) => "Join failed".into() },
+                        error: r.err(), undo: None, refresh: true,
+                    });
+                });
+            }
+            Act::SecureDelete => {
+                let paths = self.active_selected_paths();
+                if !paths.is_empty() {
+                    self.dialog = Dialog::SecureDelete { paths };
+                }
+            }
+            Act::ToggleFavorite(p) => {
+                if let Some(pos) = self.favorites.iter().position(|f| f == &p) {
+                    self.favorites.remove(pos);
+                    self.toast("Removed from Favorites", ToastKind::Info);
+                } else {
+                    self.favorites.push(p);
+                    self.toast("Added to Favorites", ToastKind::Ok);
+                }
+                tools::save_favorites(&self.favorites);
+            }
+            Act::OpenVsCode(p) => {
+                let spawned = Command::new("code").arg(&p).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
+                    .or_else(|_| Command::new("codium").arg(&p).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn());
+                match spawned {
+                    Ok(_) => self.toast("Opening in VS Code\u{2026}", ToastKind::Info),
+                    Err(_) => self.toast("VS Code not found (install 'code' command)", ToastKind::Error),
+                }
+            }
+            Act::UndoHistory => { self.dialog = Dialog::UndoHistory; }
             Act::Drop { paths, dest, copy } => self.do_drop(paths, dest, copy),
         }
     }
@@ -2982,6 +3144,19 @@ impl App {
             self.path_editing = true;
             self.path_text = self.cwd.display().to_string();
             self.focus_path = true;
+            return;
+        }
+        if ctrl && shift && pressed(egui::Key::H) {
+            push(Act::UndoHistory);
+            return;
+        }
+        if ctrl && pressed(egui::Key::Backtick) {
+            push(Act::Terminal);
+            return;
+        }
+        if ctrl && shift && pressed(egui::Key::O) {
+            let p = self.selected_entry().map(|e| e.path).unwrap_or_else(|| self.active_cwd());
+            push(Act::OpenVsCode(p));
             return;
         }
         if ctrl && pressed(egui::Key::F) {
@@ -3264,6 +3439,35 @@ impl App {
             push(Act::QuickLook);
             ui.close_menu();
         }
+        ui.separator();
+        if entry.cat == Cat::Image && ui.button("Resize / convert images\u{2026}").clicked() {
+            push(Act::BatchImage);
+            ui.close_menu();
+        }
+        if !entry.is_dir && ui.button("Checksum (SHA256 / MD5)\u{2026}").clicked() {
+            push(Act::Checksum(entry.path.clone()));
+            ui.close_menu();
+        }
+        if !entry.is_dir && ui.button("Split into parts\u{2026}").clicked() {
+            push(Act::SplitFile(entry.path.clone()));
+            ui.close_menu();
+        }
+        if entry.name.contains(".part") && ui.button("Join parts").clicked() {
+            push(Act::JoinParts(entry.path.clone()));
+            ui.close_menu();
+        }
+        if ui.button("Add / remove Favorite").clicked() {
+            push(Act::ToggleFavorite(entry.path.clone()));
+            ui.close_menu();
+        }
+        if ui.button("Open in VS Code").clicked() {
+            push(Act::OpenVsCode(entry.path.clone()));
+            ui.close_menu();
+        }
+        if ui.button("Secure delete\u{2026}").clicked() {
+            push(Act::SecureDelete);
+            ui.close_menu();
+        }
         if ui.button("Properties").clicked() {
             push(Act::Properties(entry_idx));
             ui.close_menu();
@@ -3308,6 +3512,14 @@ impl App {
         }
         if ui.button("Command palette\tCtrl+P").clicked() {
             push(Act::Palette);
+            ui.close_menu();
+        }
+        if ui.button("Find duplicates here\u{2026}").clicked() {
+            push(Act::FindDuplicates);
+            ui.close_menu();
+        }
+        if ui.button("Undo history\u{2026}\tCtrl+Shift+H").clicked() {
+            push(Act::UndoHistory);
             ui.close_menu();
         }
         if ui.button("Speed test…").clicked() {
@@ -3625,23 +3837,19 @@ impl eframe::App for App {
                         let label = if self.tabs.get(i).map(|t| self.pinned.contains(&t.cwd)).unwrap_or(false) {
                             format!("📌 {label}")
                         } else { label.clone() };
-                        let fill = if active { pal.panel } else { pal.surface };
+                        let fill = if active { pal.surface2 } else { pal.sidebar };
                         let resp = egui::Frame::none()
                             .fill(fill)
-                            .rounding(egui::Rounding {
-                                nw: 9.0,
-                                ne: 9.0,
-                                sw: 0.0,
-                                se: 0.0,
-                            })
-                            .inner_margin(egui::Margin::symmetric(12.0, 6.0))
+                            .rounding(egui::Rounding::same(11.0))
+                            .stroke(if active { egui::Stroke::new(1.0_f32, pal.accent) } else { egui::Stroke::new(1.0_f32, pal.border) })
+                            .inner_margin(egui::Margin::symmetric(14.0, 8.0))
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 8.0;
                                     let r = ui.add(
                                         egui::Label::new(
                                             egui::RichText::new(label.clone())
-                                                .size(13.0)
+                                                .size(14.0)
                                                 .color(if active {
                                                     pal.text
                                                 } else {
@@ -3734,9 +3942,9 @@ impl eframe::App for App {
                     let reserved = 548.0;
                     let crumb_w = (ui.available_width() - reserved).max(180.0);
                     {
-                        let (bar_rect, _) = ui.allocate_exact_size(egui::vec2(crumb_w, 34.0), egui::Sense::hover());
-                        ui.painter().rect_filled(bar_rect, egui::Rounding::same(10.0), pal.bg);
-                        ui.painter().rect_stroke(bar_rect, egui::Rounding::same(10.0), egui::Stroke::new(1.0_f32, pal.border));
+                        let (bar_rect, _) = ui.allocate_exact_size(egui::vec2(crumb_w, 40.0), egui::Sense::hover());
+                        ui.painter().rect_filled(bar_rect, egui::Rounding::same(13.0), pal.surface);
+                        ui.painter().rect_stroke(bar_rect, egui::Rounding::same(13.0), egui::Stroke::new(1.0_f32, pal.border));
                         let inner = bar_rect.shrink2(egui::vec2(6.0, 2.0));
                         let pencil_rect = egui::Rect::from_min_size(
                             egui::pos2(bar_rect.right() - 34.0, bar_rect.top() + 1.0),
@@ -4116,7 +4324,7 @@ impl eframe::App for App {
         // ---- Sidebar ------------------------------------------------------
         egui::SidePanel::left("sidebar")
             .resizable(false)
-            .exact_width(212.0)
+            .exact_width(236.0)
             .frame(
                 egui::Frame::none()
                     .fill(pal.sidebar)
@@ -4166,6 +4374,26 @@ impl eframe::App for App {
                         self.sidebar_row(ui, &pal, "🔖", &label, path, &acts);
                     }
                 }
+                if !self.favorites.is_empty() {
+                    ui.add_space(12.0);
+                    ui.label(egui::RichText::new("FAVORITES").size(11.0).color(pal.faint).strong());
+                    ui.add_space(4.0);
+                    let favs: Vec<PathBuf> = self.favorites.iter().take(6).cloned().collect();
+                    for path in favs {
+                        let label = file_name_of(&path);
+                        self.sidebar_row(ui, &pal, "\u{2605}", &label, path, &acts);
+                    }
+                }
+                if !self.recent.is_empty() {
+                    ui.add_space(12.0);
+                    ui.label(egui::RichText::new("RECENT").size(11.0).color(pal.faint).strong());
+                    ui.add_space(4.0);
+                    let recents: Vec<PathBuf> = self.recent.iter().filter(|p| p.is_dir()).take(5).cloned().collect();
+                    for path in recents {
+                        let label = file_name_of(&path);
+                        self.sidebar_row(ui, &pal, "\u{25f7}", &label, path, &acts);
+                    }
+                }
                 if !self.mounts_list.is_empty() {
                     ui.add_space(10.0);
                     ui.label(egui::RichText::new("DEVICES").size(10.5).color(pal.faint).strong());
@@ -4189,11 +4417,11 @@ impl eframe::App for App {
                     let trash_dir = home_dir().join(".local/share/Trash/files");
                     let is_current = self.cwd == trash_dir;
                     let (rect, resp) = ui.allocate_exact_size(
-                        egui::vec2(ui.available_width(), 36.0),
+                        egui::vec2(ui.available_width(), 42.0),
                         egui::Sense::click(),
                     );
                     if is_current {
-                        ui.painter().rect_filled(rect, 9.0, pal.selected);
+                        ui.painter().rect_filled(rect, 12.0, pal.selected);
                     } else if resp.hovered()
                         || resp.dnd_hover_payload::<DragPayload>().is_some()
                     {
@@ -4448,7 +4676,7 @@ impl App {
             ui.label(egui::RichText::new("Loading…").color(pal.muted));
             return;
         }
-        let row_h = if self.settings.compact { 34.0 } else { 44.0 };
+        let row_h = if self.settings.compact { 36.0 } else { 50.0 };
         let total = self.pane2.entries.len();
         let entries = self.pane2.entries.clone();
         let mut clicked: Option<(usize, bool)> = None; // (index, double)
@@ -4512,6 +4740,9 @@ impl App {
             ("Make Astro default file manager / restore", "default-fm"),
             ("Speed test", "benchmark"), ("Keyboard shortcuts", "help"),
             ("Go home", "home"), ("Go Downloads", "downloads"), ("Go Documents", "documents"),
+            ("Find duplicates here", "dupes"), ("Resize / convert selected images", "batch-img"),
+            ("Undo history (Ctrl+Shift+H)", "history"), ("Open in VS Code (Ctrl+Shift+O)", "vscode"),
+            ("Secure delete selected", "secure-del"),
         ];
         let q = query.to_lowercase();
         let filtered: Vec<(&str, &str)> = commands.iter().cloned()
@@ -4584,6 +4815,11 @@ impl App {
                 "home" => acts.borrow_mut().push(Act::Navigate(home_dir())),
                 "downloads" => acts.borrow_mut().push(Act::Navigate(home_dir().join("Downloads"))),
                 "documents" => acts.borrow_mut().push(Act::Navigate(home_dir().join("Documents"))),
+                "dupes" => acts.borrow_mut().push(Act::FindDuplicates),
+                "batch-img" => acts.borrow_mut().push(Act::BatchImage),
+                "history" => acts.borrow_mut().push(Act::UndoHistory),
+                "vscode" => { let p = self.selected_entry().map(|e| e.path).unwrap_or_else(|| self.active_cwd()); acts.borrow_mut().push(Act::OpenVsCode(p)); }
+                "secure-del" => acts.borrow_mut().push(Act::SecureDelete),
                 _ => {}
             }
         }
@@ -4665,7 +4901,8 @@ impl App {
         );
         let drop_hover = resp.dnd_hover_payload::<DragPayload>().is_some();
         if is_current {
-            ui.painter().rect_filled(rect, 9.0, pal.selected);
+            ui.painter().rect_filled(rect, 12.0, pal.selected);
+            ui.painter().rect_stroke(rect, 12.0, egui::Stroke::new(1.0_f32, pal.accent));
             // Accent bar on the left edge of the selected pill.
             let bar = egui::Rect::from_min_size(
                 egui::pos2(rect.left() + 3.0, rect.top() + 8.0),
@@ -4682,11 +4919,19 @@ impl App {
                 egui::Stroke::new(1.5_f32, pal.accent),
             );
         }
+        // v2.1: icon chip + label, rustyfiles-style sidebar row.
+        let chip = egui::Rect::from_min_size(
+            egui::pos2(rect.left() + 8.0, rect.center().y - 15.0),
+            egui::vec2(30.0, 30.0),
+        );
+        ui.painter().rect_filled(chip, 9.0, if is_current { pal.surface2 } else { pal.surface });
+        ui.painter().text(chip.center(), egui::Align2::CENTER_CENTER, glyph,
+            egui::FontId::proportional(15.0), if is_current { pal.accent_soft } else { pal.muted });
         ui.painter().text(
-            egui::pos2(rect.left() + 14.0, rect.center().y),
+            egui::pos2(rect.left() + 48.0, rect.center().y),
             egui::Align2::LEFT_CENTER,
-            format!("{glyph}  {label}"),
-            egui::FontId::proportional(13.5),
+            truncate_to(label, 24),
+            egui::FontId::proportional(14.5),
             if is_current { pal.text } else { pal.muted },
         );
         if let Some(payload) = resp.dnd_release_payload::<DragPayload>() {
@@ -5057,7 +5302,7 @@ impl App {
                         pal.faint
                     };
                     let (rect, resp) =
-                        ui.allocate_exact_size(egui::vec2(w, 24.0), egui::Sense::click());
+                        ui.allocate_exact_size(egui::vec2(w, 30.0), egui::Sense::click());
                     if resp.hovered() {
                         ui.painter().rect_filled(rect, egui::Rounding::same(6.0), pal.hover);
                     }
@@ -5074,7 +5319,7 @@ impl App {
                             egui::Align2::LEFT_CENTER
                         },
                         &text,
-                        egui::FontId::proportional(11.5),
+                        egui::FontId::proportional(12.0),
                         color,
                     );
                     if app.settings.sort_key == key {
@@ -5121,7 +5366,7 @@ impl App {
             });
             ui.separator();
 
-            let row_h = if compact { 34.0 } else { 44.0 };
+            let row_h = if compact { 36.0 } else { 50.0 };
             let total = self.display.len();
             let mut scroll = egui::ScrollArea::vertical()
                 .id_salt("list")
@@ -5181,23 +5426,23 @@ impl App {
                         egui::emath::easing::cubic_out,
                     );
                     if is_sel {
-                        ui.painter().rect_filled(rect, 9.0, pal.selected);
+                        ui.painter().rect_filled(rect, 12.0, pal.selected);
                         ui.painter().rect_stroke(
                             rect,
-                            9.0,
+                            12.0,
                             egui::Stroke::new(1.0_f32, pal.accent),
                         );
                     } else if drop_hover {
-                        ui.painter().rect_filled(rect, 9.0, pal.selected);
+                        ui.painter().rect_filled(rect, 12.0, pal.selected);
                         ui.painter().rect_stroke(
                             rect,
-                            9.0,
+                            12.0,
                             egui::Stroke::new(1.5_f32, pal.accent),
                         );
                     } else if hover_t > 0.01 && self.hovered_key.as_ref() == Some(&e.path) {
                         ui.painter().rect_filled(
                             rect,
-                            9.0,
+                            12.0,
                             lerp_color(pal.bg, pal.hover, hover_t),
                         );
                     } else if resp.hovered() {
@@ -5213,7 +5458,7 @@ impl App {
                         pal.text
                     };
                     let meta_color = if dimmed { pal.faint } else { pal.muted };
-                    let badge_size = if compact { 24.0 } else { 30.0 };
+                    let badge_size = if compact { 26.0 } else { 36.0 };
                     let badge = egui::Rect::from_min_size(
                         egui::pos2(
                             rect.left() + 8.0,
@@ -5251,7 +5496,7 @@ impl App {
                         egui::pos2(name_x, name_y),
                         egui::Align2::LEFT_CENTER,
                         truncate_to(&e.name, max_name_chars),
-                        egui::FontId::proportional(if compact { 13.0 } else { 14.0 }),
+                        egui::FontId::proportional(if compact { 13.5 } else { 15.0 }),
                         name_color,
                     );
                     if self.searching && !compact {
@@ -5290,14 +5535,14 @@ impl App {
                         egui::pos2(rect.left() + name_w + size_w - 10.0, rect.center().y),
                         egui::Align2::RIGHT_CENTER,
                         &e.size_text,
-                        egui::FontId::proportional(12.5),
+                        egui::FontId::proportional(13.0),
                         meta_color,
                     );
                     painter.text(
                         egui::pos2(rect.left() + name_w + size_w + 12.0, rect.center().y),
                         egui::Align2::LEFT_CENTER,
                         &e.mod_text,
-                        egui::FontId::proportional(12.5),
+                        egui::FontId::proportional(13.0),
                         meta_color,
                     );
                     painter.text(
@@ -5307,7 +5552,7 @@ impl App {
                         ),
                         egui::Align2::LEFT_CENTER,
                         truncate_to(&e.kind, 15),
-                        egui::FontId::proportional(12.5),
+                        egui::FontId::proportional(13.0),
                         meta_color,
                     );
                     // Drag source: selected set if this row is selected.
@@ -5987,6 +6232,287 @@ impl App {
                     self.dialog = Dialog::Benchmark { text };
                 }
             }
+            Dialog::Duplicates { root, groups, mut checked } => {
+                let mut open = true;
+                let mut close = false;
+                egui::Window::new("Duplicate files")
+                    .collapsible(false).resizable(true)
+                    .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                    .open(&mut open)
+                    .show(ctx, |ui| {
+                        ui.set_min_width(640.0);
+                        ui.label(egui::RichText::new(truncate_to(&root.display().to_string(), 72)).size(12.5).color(pal.muted));
+                        ui.add_space(6.0);
+                        match &groups {
+                            None => { ui.horizontal(|ui| { ui.spinner(); ui.label("Scanning and hashing files…"); }); }
+                            Some(groups) if groups.is_empty() => {
+                                ui.label("No duplicate files found. 🎉");
+                            }
+                            Some(groups) => {
+                                let wasted = tools::wasted_bytes(groups);
+                                let checked_bytes: u64 = groups.iter().flat_map(|g| g.paths.iter().filter(|p| checked.contains(*p)).map(move |_| g.size)).sum();
+                                ui.label(egui::RichText::new(format!("{} duplicate group(s) · {} wasted · {} checked for Trash",
+                                    groups.len(), human_size(wasted), human_size(checked_bytes))).size(13.0).color(pal.muted));
+                                ui.add_space(6.0);
+                                egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
+                                    for g in groups {
+                                        ui.label(egui::RichText::new(format!("{} each · {} copies", human_size(g.size), g.paths.len())).size(12.5).color(pal.accent_soft).strong());
+                                        for p in &g.paths {
+                                            let mut on = checked.contains(p);
+                                            if ui.checkbox(&mut on, truncate_to(&p.display().to_string(), 84)).changed() {
+                                                if on { checked.insert(p.clone()); } else { checked.remove(p); }
+                                            }
+                                        }
+                                        ui.add_space(6.0);
+                                    }
+                                });
+                                ui.add_space(8.0);
+                                ui.horizontal(|ui| {
+                                    if ui.add_enabled(!checked.is_empty(), egui::Button::new(format!("Move {} checked to Trash", checked.len()))).clicked() {
+                                        let paths: Vec<PathBuf> = checked.iter().cloned().collect();
+                                        let tx = self.tx.clone();
+                                        std::thread::spawn(move || {
+                                            let originals = paths.clone();
+                                            let r = trash_paths(&paths);
+                                            let _ = tx.send(Msg::OpDone {
+                                                label: format!("Moved {} duplicate(s) to Trash", originals.len()),
+                                                error: r.err(),
+                                                undo: Some(Undo::Trash { originals }),
+                                                refresh: true,
+                                            });
+                                        });
+                                        close = true;
+                                    }
+                                    if ui.button("Close").clicked() { close = true; }
+                                });
+                            }
+                        }
+                    });
+                if open && !close {
+                    self.dialog = Dialog::Duplicates { root, groups, checked };
+                }
+            }
+            Dialog::Checksum { path, result, mut compare } => {
+                let mut open = true;
+                let mut close = false;
+                egui::Window::new("Checksum")
+                    .collapsible(false).resizable(true)
+                    .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                    .open(&mut open)
+                    .show(ctx, |ui| {
+                        ui.set_min_width(600.0);
+                        ui.label(egui::RichText::new(file_name_of(&path)).size(15.0).strong());
+                        ui.add_space(6.0);
+                        match &result {
+                            None => { ui.horizontal(|ui| { ui.spinner(); ui.label("Hashing file…"); }); }
+                            Some(Err(e)) => { ui.label(egui::RichText::new(e).color(pal.danger)); }
+                            Some(Ok((sha, md5))) => {
+                                for (label, hash) in [("SHA256", sha), ("MD5", md5)] {
+                                    ui.label(egui::RichText::new(label).size(11.5).color(pal.faint).strong());
+                                    ui.horizontal(|ui| {
+                                        ui.label(egui::RichText::new(hash).monospace().size(12.0));
+                                        if ui.small_button("Copy").clicked() {
+                                            ui.ctx().copy_text(hash.clone());
+                                        }
+                                    });
+                                    ui.add_space(4.0);
+                                }
+                                ui.add_space(4.0);
+                                ui.label(egui::RichText::new("Compare with a hash:").size(12.5).color(pal.muted));
+                                ui.add(egui::TextEdit::singleline(&mut compare).hint_text("Paste SHA256 or MD5 here").desired_width(560.0));
+                                let cmp = compare.trim().to_lowercase();
+                                if !cmp.is_empty() {
+                                    let matched = cmp == sha.to_lowercase() || cmp == md5.to_lowercase();
+                                    ui.label(egui::RichText::new(if matched { "✓ Match — file is intact" } else { "✗ No match" })
+                                        .size(14.0).color(if matched { pal.accent } else { pal.danger }).strong());
+                                }
+                            }
+                        }
+                        ui.add_space(10.0);
+                        if ui.button("Close").clicked() { close = true; }
+                    });
+                if open && !close {
+                    self.dialog = Dialog::Checksum { path, result, compare };
+                }
+            }
+            Dialog::BatchImage { paths, mut fmt, mut max_dim } => {
+                let mut open = true;
+                let mut close = false;
+                egui::Window::new("Resize / convert images")
+                    .collapsible(false).resizable(false)
+                    .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                    .open(&mut open)
+                    .show(ctx, |ui| {
+                        ui.set_min_width(440.0);
+                        ui.label(format!("{} image(s) selected. Originals are kept; new files are saved beside them.", paths.len()));
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            ui.label("Format:");
+                            for (i, label) in ["Keep format", "PNG", "JPEG", "WebP", "BMP"].iter().enumerate() {
+                                if ui.selectable_label(fmt == i, *label).clicked() { fmt = i; }
+                            }
+                        });
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.label("Max width/height (px, blank = keep):");
+                            ui.add(egui::TextEdit::singleline(&mut max_dim).desired_width(90.0));
+                        });
+                        ui.add_space(12.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("Convert").clicked() {
+                                let format = match fmt {
+                                    1 => Some(media::ImgFormat::Png),
+                                    2 => Some(media::ImgFormat::Jpeg),
+                                    3 => Some(media::ImgFormat::Webp),
+                                    4 => Some(media::ImgFormat::Bmp),
+                                    _ => None,
+                                };
+                                let opts = media::BatchOpts {
+                                    max_dim: max_dim.trim().parse::<u32>().ok().filter(|v| *v > 0),
+                                    format,
+                                    quality: 88,
+                                };
+                                let tx = self.tx.clone();
+                                self.op_label = Some("Converting images…".into());
+                                let paths = paths.clone();
+                                std::thread::spawn(move || {
+                                    let results = media::batch_convert(&paths, &opts, &|_, _| {});
+                                    let ok: Vec<PathBuf> = results.iter().filter_map(|r| r.clone().ok()).collect();
+                                    let failed = results.len() - ok.len();
+                                    let _ = tx.send(Msg::OpDone {
+                                        label: format!("Converted {} image(s){}", ok.len(), if failed > 0 { format!(", {failed} failed") } else { String::new() }),
+                                        error: if ok.is_empty() { Some("no images converted".into()) } else { None },
+                                        undo: if ok.is_empty() { None } else { Some(Undo::Created { paths: ok }) },
+                                        refresh: true,
+                                    });
+                                });
+                                close = true;
+                            }
+                            if ui.button("Cancel").clicked() { close = true; }
+                        });
+                    });
+                if open && !close {
+                    self.dialog = Dialog::BatchImage { paths, fmt, max_dim };
+                }
+            }
+            Dialog::Split { path, mut size_mb } => {
+                let mut open = true;
+                let mut close = false;
+                egui::Window::new("Split file into parts")
+                    .collapsible(false).resizable(false)
+                    .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                    .open(&mut open)
+                    .show(ctx, |ui| {
+                        ui.set_min_width(420.0);
+                        ui.label(format!("Split {} into .part001, .part002, … plus a manifest with SHA256 for safe joining.", file_name_of(&path)));
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            ui.label("Part size (MB):");
+                            ui.add(egui::TextEdit::singleline(&mut size_mb).desired_width(90.0));
+                        });
+                        ui.add_space(12.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("Split").clicked() {
+                                let mb: u64 = size_mb.trim().parse().unwrap_or(100).max(1);
+                                let tx = self.tx.clone();
+                                self.op_label = Some("Splitting file…".into());
+                                let path = path.clone();
+                                std::thread::spawn(move || {
+                                    let r = tools::split_file(&path, mb * 1024 * 1024);
+                                    let _ = tx.send(Msg::OpDone {
+                                        label: match &r { Ok(parts) => format!("Split into {} part(s)", parts.len()), Err(_) => "Split failed".into() },
+                                        error: r.err(), undo: None, refresh: true,
+                                    });
+                                });
+                                close = true;
+                            }
+                            if ui.button("Cancel").clicked() { close = true; }
+                        });
+                    });
+                if open && !close {
+                    self.dialog = Dialog::Split { path, size_mb };
+                }
+            }
+            Dialog::SecureDelete { paths } => {
+                let mut open = true;
+                let mut close = false;
+                egui::Window::new("Secure delete")
+                    .collapsible(false).resizable(false)
+                    .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                    .open(&mut open)
+                    .show(ctx, |ui| {
+                        ui.set_min_width(460.0);
+                        ui.label(egui::RichText::new(format!("Overwrite and permanently delete {} item(s)?", paths.len())).size(15.0).strong());
+                        ui.add_space(6.0);
+                        ui.label("Files are overwritten with zeros and random bytes, then deleted. This cannot be undone. Note: on SSDs, wear-leveling means old data blocks may still exist inside the drive — for full certainty use drive encryption.");
+                        ui.add_space(12.0);
+                        ui.horizontal(|ui| {
+                            if ui.add(egui::Button::new(egui::RichText::new("Secure delete").color(pal.danger))).clicked() {
+                                let tx = self.tx.clone();
+                                self.op_label = Some("Securely deleting…".into());
+                                let paths = paths.clone();
+                                std::thread::spawn(move || {
+                                    let mut errors = Vec::new();
+                                    for p in &paths {
+                                        if let Err(e) = tools::secure_delete(p) { errors.push(e); }
+                                    }
+                                    let _ = tx.send(Msg::OpDone {
+                                        label: format!("Securely deleted {} item(s)", paths.len() - errors.len()),
+                                        error: if errors.is_empty() { None } else { Some(errors.join("; ")) },
+                                        undo: None, refresh: true,
+                                    });
+                                });
+                                close = true;
+                            }
+                            if ui.button("Cancel").clicked() { close = true; }
+                        });
+                    });
+                if open && !close {
+                    self.dialog = Dialog::SecureDelete { paths };
+                }
+            }
+            Dialog::UndoHistory => {
+                let mut open = true;
+                let mut close = false;
+                let mut do_undo = false;
+                let mut do_redo = false;
+                egui::Window::new("Undo history")
+                    .collapsible(false).resizable(true)
+                    .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                    .open(&mut open)
+                    .show(ctx, |ui| {
+                        ui.set_min_width(460.0);
+                        if self.undo_stack.is_empty() && self.redo_stack.is_empty() {
+                            ui.label("Nothing yet. Rename, move, trash or create something and it will appear here.");
+                        }
+                        egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                            for (i, u) in self.undo_stack.iter().enumerate() {
+                                let latest = i + 1 == self.undo_stack.len();
+                                ui.horizontal(|ui| {
+                                    ui.label(egui::RichText::new(if latest { "●" } else { "○" }).color(pal.accent));
+                                    ui.label(egui::RichText::new(undo_label(u)).size(13.5).color(if latest { pal.text } else { pal.muted }));
+                                });
+                            }
+                            for u in self.redo_stack.iter().rev() {
+                                ui.horizontal(|ui| {
+                                    ui.label(egui::RichText::new("↷").color(pal.faint));
+                                    ui.label(egui::RichText::new(format!("{} (undone)", undo_label(u))).size(13.5).color(pal.faint));
+                                });
+                            }
+                        });
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            if ui.add_enabled(!self.undo_stack.is_empty(), egui::Button::new("Undo  Ctrl+Z")).clicked() { do_undo = true; }
+                            if ui.add_enabled(!self.redo_stack.is_empty(), egui::Button::new("Redo  Ctrl+Y")).clicked() { do_redo = true; }
+                            if ui.button("Close").clicked() { close = true; }
+                        });
+                    });
+                if do_undo { self.do_undo(); }
+                if do_redo { self.do_redo(); }
+                if open && !close {
+                    self.dialog = Dialog::UndoHistory;
+                }
+            }
             Dialog::Help => {
                 let mut open = true;
                 let mut close = false;
@@ -6009,6 +6535,9 @@ impl App {
                             ("Ctrl+Shift+C / M", "Copy / move to other pane"),
                             ("Ctrl+Y", "Redo"),
                             ("Ctrl+H", "Show / hide hidden files"),
+                            ("Ctrl+Shift+H", "Undo history panel"),
+                            ("Ctrl+`", "Open terminal here"),
+                            ("Ctrl+Shift+O", "Open in VS Code"),
                             ("Ctrl+C / X / V", "Copy / Cut / Paste (works with Nemo)"),
                             ("Ctrl+Z", "Undo rename / move / create"),
                             ("Ctrl+A", "Select all"),
