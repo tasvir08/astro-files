@@ -64,7 +64,7 @@ fn tab_width(available: f32, count: usize) -> f32 {
     if count == 0 { return 208.0; }
     // Reserve 38px for the + button and 2px gaps between tabs.
     let usable = available - 38.0 - (count as f32) * 2.0;
-    (usable / count as f32).clamp(112.0, 208.0)
+    (usable / count as f32).clamp(72.0, 208.0)
 }
 
 // ---------------------------------------------------------------------------
@@ -4758,7 +4758,7 @@ impl eframe::App for App {
                             .on_hover_text("Clear search")
                             .clicked()
                     } else {
-                        ui.add_space(32.0);
+                        ui.add_space(28.0);
                         false
                     };
                     if clear_clicked {
@@ -7676,8 +7676,8 @@ mod tests {
         assert_eq!(tab_width(1240.0, 1), 208.0);
         assert_eq!(tab_width(1240.0, 3), 208.0);
         let w = tab_width(700.0, 5);
-        assert!((112.0..=208.0).contains(&w));
-        assert_eq!(tab_width(400.0, 10), 112.0);
+        assert!((72.0..=208.0).contains(&w));
+        assert_eq!(tab_width(400.0, 10), 72.0);
     }
 
     fn entry(name: &str, is_dir: bool, size: u64) -> Entry {
