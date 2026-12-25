@@ -1,4 +1,4 @@
-# Astro Files 2.0.0
+# Astro Files 2.1.0
 
 An extremely fast, clean alternative file manager for Linux Mint.
 Native Rust desktop app (egui) — not a web page, no Electron, one small binary.
@@ -9,12 +9,12 @@ with a subtle deep-space dark theme (dark charcoal/navy-black, mint-green
 accent, faint stars in the sidebar only) and a clean light theme if you prefer.
 Small icon toolbar with tooltips — no big labeled buttons, no clutter text.
 
-![Astro Files 2.0](screenshot-astro-v2.png)
+![Astro Files 2.1](screenshot-astro-v2.1.png)
 
 ## Install on Mint (easiest)
 
-1. Download `astro-files_2.0.0_amd64.deb`
-2. Double-click it and click **Install** (or: `sudo apt install ./astro-files_2.0.0_amd64.deb`)
+1. Download `astro-files_2.1.0_amd64.deb`
+2. Double-click it and click **Install** (or: `sudo apt install ./astro-files_2.1.0_amd64.deb`)
 3. Open **Astro Files** from your application menu.
 
 Alternative (no sudo): unzip `astro-files.zip`, then run `./install.sh`.
@@ -27,6 +27,34 @@ If needed: `sudo apt install libxkbcommon-x11-0 libxcb-xkb1 libgl1 libx11-6`
 The binary was built on Ubuntu 24.04, so it runs on current/newest Mint
 releases (glibc 2.39+). On much older Mint versions, build from source:
 install Rust from https://rustup.rs, then `cargo build --release`.
+
+## What's new in 2.1.0
+
+- **Visibly redesigned UI** — layered deep-space slate theme (dark, not
+  purple), teal-mint accent, pill tabs, taller rows with bigger file
+  badges, icon-chip sidebar with Favorites + Recent sections, polished
+  address bar. Traditional Nemo/Explorer layout, small icon buttons,
+  no clutter.
+- **Duplicate finder** — background size+SHA256 scan of the current
+  folder, wasted-space total, pre-checked extra copies, move to Trash
+  (undoable).
+- **Batch image resize/convert** — selected images, max dimension,
+  PNG/JPEG/WebP/BMP, originals kept.
+- **Checksum verify** — SHA256 + MD5 with copy buttons and paste-to-compare.
+- **Recent files + Favorites** pinned in the sidebar (persisted in
+  `~/.config/astro-files/`).
+- **Split / join large files** — `.part001`… parts + manifest with
+  SHA256; join verifies integrity.
+- **Secure delete** — overwrite (zeros + random) then delete, with an
+  honest SSD wear-leveling note.
+- **Folder sizes always visible** — computed in background, cached,
+  never freezes the UI.
+- **Open in VS Code** (context menu / Ctrl+Shift+O) and terminal
+  (Ctrl+`).
+- **PDF first-page preview** via `pdftoppm`/`mutool` when installed
+  (`sudo apt install poppler-utils`), graceful fallback otherwise.
+- **Undo history panel** (Ctrl+Shift+H) — see every action, undo/redo
+  from the panel.
 
 ## What's new in 2.0.0
 

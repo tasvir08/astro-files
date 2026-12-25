@@ -43,7 +43,7 @@ cp Cargo.toml Cargo.lock README.md astro-files.desktop install.sh .gitignore "$S
 cp src/*.rs "$STAGE/src/"
 cp assets/astro-files.png "$STAGE/assets/"
 cp packaging/package.sh "$STAGE/packaging/"
-cp screenshot-astro.png screenshot-astro-v2.png "$STAGE/" 2>/dev/null || true
+cp screenshot-astro.png screenshot-astro-v2.png screenshot-astro-v2.1.png "$STAGE/" 2>/dev/null || true
 install -m 0755 "$BIN" "$STAGE/astro-files"
 (cd "$(dirname "$STAGE")" && zip -qr "$OUT/astro-files.zip" astro-files) 2>/dev/null || \
   (cd "$(dirname "$STAGE")" && python3 -c "import shutil,sys; shutil.make_archive(sys.argv[1],'zip',root_dir='.',base_dir='astro-files')" "$OUT/astro-files")
