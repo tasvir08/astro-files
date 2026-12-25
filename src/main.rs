@@ -901,6 +901,86 @@ fn unique_dest(dir: &Path, name: &str) -> PathBuf {
     dir.join(format!("{stem} (copy {}){ext}", std::process::id()))
 }
 
+/// Apps that declare they can open this file's type (from .desktop
+/// MimeType lists). Returns (display name, Exec line).
+fn open_with_apps(path: &Path) -> Vec<(String, String)> {
+    let mime = Command::new("xdg-mime")
+        .args(["query", "filetype"])
+        .arg(path)
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+    let mut apps: Vec<(String, String)> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for dir in [
+        home_dir().join(".local/share/applications"),
+        PathBuf::from("/usr/share/applications"),
+        PathBuf::from("/var/lib/flatpak/exports/share/applications"),
+    ] {
+        let Ok(rd) = fs::read_dir(&dir) else { continue };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.extension().map(|x| x != "desktop").unwrap_or(true) { continue; }
+            let Ok(text) = fs::read_to_string(&p) else { continue };
+            let mut name = String::new();
+            let mut exec = String::new();
+            let mut mimes = String::new();
+            let mut nodisplay = false;
+            let mut in_entry = false;
+            for line in text.lines() {
+                if line.starts_with('[') { in_entry = line == "[Desktop Entry]"; continue; }
+                if !in_entry { continue; }
+                if let Some(v) = line.strip_prefix("Name=") { if name.is_empty() { name = v.to_string(); } }
+                else if let Some(v) = line.strip_prefix("Exec=") { exec = v.to_string(); }
+                else if let Some(v) = line.strip_prefix("MimeType=") { mimes = v.to_string(); }
+                else if line == "NoDisplay=true" { nodisplay = true; }
+            }
+            if nodisplay || name.is_empty() || exec.is_empty() { continue; }
+            if !mime.is_empty() && !mimes.split(';').any(|m| m == mime) { continue; }
+            if seen.insert(name.clone()) {
+                apps.push((name, exec));
+            }
+        }
+    }
+    apps.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+    apps.truncate(24);
+    apps
+}
+
+fn launch_exec(exec: &str, path: &Path) {
+    // Minimal Exec handling: strip field codes, append the file.
+    let mut parts: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut quoted = false;
+    for ch in exec.chars() {
+        match ch {
+            '"' => quoted = !quoted,
+            ' ' if !quoted => { if !cur.is_empty() { parts.push(std::mem::take(&mut cur)); } }
+            _ => cur.push(ch),
+        }
+    }
+    if !cur.is_empty() { parts.push(cur); }
+    let mut args: Vec<String> = Vec::new();
+    let mut placed = false;
+    for part in parts.into_iter().skip(1) {
+        if part == "%f" || part == "%F" || part == "%u" || part == "%U" {
+            args.push(path.display().to_string());
+            placed = true;
+        } else if !part.starts_with('%') {
+            args.push(part);
+        }
+    }
+    if !placed { args.push(path.display().to_string()); }
+    let prog = exec.split_whitespace().next().unwrap_or("xdg-open");
+    let _ = Command::new(prog)
+        .args(&args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+}
+
 fn open_with_default(path: &Path) {
     let _ = Command::new("xdg-open")
         .arg(path)
@@ -1234,6 +1314,7 @@ enum Dialog {
     Split { path: PathBuf, size_mb: String },
     SecureDelete { paths: Vec<PathBuf> },
     UndoHistory,
+    OpenWith { path: PathBuf, apps: Vec<(String, String)> },
 }
 
 #[derive(Clone)]
@@ -3015,6 +3096,9 @@ impl App {
 enum Act {
     Navigate(PathBuf),
     NavigateTrash,
+    EmptyTrash,
+    NewTabPath(PathBuf),
+    OpenWith(PathBuf),
     Open(usize),
     OpenNewTab(usize),
     Back,
@@ -3128,6 +3212,11 @@ impl App {
                     }
                 }
             }
+            Act::NewTabPath(p) => self.new_tab(p),
+            Act::OpenWith(p) => {
+                let apps = open_with_apps(&p);
+                self.dialog = Dialog::OpenWith { path: p, apps };
+            }
             Act::Back => self.go_back(),
             Act::Forward => self.go_forward(),
             Act::Up => self.go_up(),
@@ -3154,6 +3243,21 @@ impl App {
                 }
             }
             Act::Trash => self.do_trash_selected(),
+            Act::EmptyTrash => {
+                let files_dir = home_dir().join(".local/share/Trash/files");
+                let info_dir = home_dir().join(".local/share/Trash/info");
+                let mut paths: Vec<PathBuf> = Vec::new();
+                for dir in [&files_dir, &info_dir] {
+                    if let Ok(rd) = fs::read_dir(dir) {
+                        paths.extend(rd.flatten().map(|e| e.path()));
+                    }
+                }
+                if paths.is_empty() {
+                    self.toast("Trash is already empty", ToastKind::Info);
+                } else {
+                    self.dialog = Dialog::ConfirmPermanent { paths };
+                }
+            }
             Act::Permanent => {
                 let paths = self.active_selected_paths();
                 if !paths.is_empty() {
@@ -3788,6 +3892,7 @@ impl App {
         let item = |ui: &mut egui::Ui, label: &str| ui.button(label).clicked();
         if item(ui, "Open") { push(Act::Open(entry_idx)); ui.close_menu(); }
         if entry.is_dir && item(ui, "Open in new tab") { push(Act::OpenNewTab(entry_idx)); ui.close_menu(); }
+        if !entry.is_dir && item(ui, "Open with…") { push(Act::OpenWith(entry.path.clone())); ui.close_menu(); }
         if item(ui, "Quick Look") { push(Act::QuickLook); ui.close_menu(); }
         ui.separator();
         if item(ui, "Copy") { push(Act::Copy); ui.close_menu(); }
@@ -3832,8 +3937,15 @@ impl App {
         if item(ui, "Properties") { push(Act::Properties(entry_idx)); ui.close_menu(); }
     }
 
-    fn background_context_menu(ui: &mut egui::Ui, acts: &std::cell::RefCell<Vec<Act>>) {
+    fn background_context_menu(ui: &mut egui::Ui, acts: &std::cell::RefCell<Vec<Act>>, cwd: &Path) {
         let push = |a: Act| acts.borrow_mut().push(a);
+        if cwd.to_string_lossy().contains("/.local/share/Trash/") {
+            if ui.button("Empty Trash").clicked() {
+                push(Act::EmptyTrash);
+                ui.close_menu();
+            }
+            ui.separator();
+        }
         if ui.button("New folder").clicked() {
             push(Act::NewFolder);
             ui.close_menu();
@@ -5501,6 +5613,20 @@ impl App {
                 copy: ui.input(|i| i.modifiers.ctrl),
             });
         }
+        resp.context_menu(|ui| {
+            if ui.button("Open").clicked() {
+                acts.borrow_mut().push(Act::Navigate(path.clone()));
+                ui.close_menu();
+            }
+            if ui.button("Open in new tab").clicked() {
+                acts.borrow_mut().push(Act::NewTabPath(path.clone()));
+                ui.close_menu();
+            }
+            if ui.button("Copy path").clicked() {
+                acts.borrow_mut().push(Act::CopyPath(path.clone()));
+                ui.close_menu();
+            }
+        });
         if resp.clicked() {
             acts.borrow_mut().push(Act::Navigate(path));
         }
@@ -5828,7 +5954,8 @@ impl App {
             // Background right-click + drop-into-current-folder.
             let rect = ui.available_rect_before_wrap();
             let resp = ui.interact(rect, ui.id().with("bg_empty"), egui::Sense::click());
-            resp.context_menu(|ui| Self::background_context_menu(ui, acts));
+            let cwd_bg = self.cwd.clone();
+            resp.context_menu(|ui| Self::background_context_menu(ui, acts, &cwd_bg));
             if let Some(payload) = resp.dnd_release_payload::<DragPayload>() {
                 acts.borrow_mut().push(Act::Drop {
                     paths: payload.paths.clone(),
@@ -6311,7 +6438,8 @@ impl App {
                 egui::Sense::click(),
             );
             let _ = rect;
-            resp.context_menu(|ui| Self::background_context_menu(ui, acts));
+            let cwd_bg = self.cwd.clone();
+            resp.context_menu(|ui| Self::background_context_menu(ui, acts, &cwd_bg));
             if resp.clicked() {
                 self.clear_selection();
             }
@@ -7134,6 +7262,41 @@ impl App {
                     });
                 if open && !close {
                     self.dialog = Dialog::SecureDelete { paths };
+                }
+            }
+            Dialog::OpenWith { path, apps } => {
+                let mut open = true;
+                let mut close = false;
+                egui::Window::new("Open with")
+                    .collapsible(false)
+                    .resizable(false)
+                    .movable(true)
+                    .default_pos(ctx.screen_rect().center() - egui::vec2(190.0, 160.0))
+                    .open(&mut open)
+                    .show(ctx, |ui| {
+                        ui.set_min_width(340.0);
+                        ui.label(egui::RichText::new(truncate_to(&path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), 44)).color(pal.muted).size(12.5));
+                        ui.add_space(6.0);
+                        if apps.is_empty() {
+                            ui.label(egui::RichText::new("No app found for this file type.").color(pal.muted));
+                        }
+                        egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                            for (name, exec) in &apps {
+                                if ui.add_sized([340.0, 34.0], egui::Button::new(name)).clicked() {
+                                    launch_exec(exec, &path);
+                                    close = true;
+                                }
+                            }
+                        });
+                        ui.add_space(8.0);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.add_sized([96.0, 34.0], egui::Button::new("Cancel")).clicked() {
+                                close = true;
+                            }
+                        });
+                    });
+                if open && !close {
+                    self.dialog = Dialog::OpenWith { path, apps };
                 }
             }
             Dialog::UndoHistory => {
