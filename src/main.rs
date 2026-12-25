@@ -1205,6 +1205,22 @@ fn expand_tilde(s: &str) -> PathBuf {
     }
 }
 
+/// Plain-English version of an io error (no raw "(os error 13)").
+fn friendly_error(e: &std::io::Error) -> String {
+    use std::io::ErrorKind::*;
+    match e.kind() {
+        PermissionDenied => "permission denied".to_string(),
+        NotFound => "file not found".to_string(),
+        AlreadyExists => "already exists".to_string(),
+        StorageFull => "disk is full".to_string(),
+        ReadOnlyFilesystem => "read-only filesystem".to_string(),
+        _ => {
+            let msg = e.to_string();
+            msg.split(" (os error").next().unwrap_or(&msg).to_string()
+        }
+    }
+}
+
 fn truncate_left(s: &str, max_chars: usize) -> String {
     let n = s.chars().count();
     if n <= max_chars { return s.to_string(); }
@@ -1465,6 +1481,7 @@ struct App {
     /// archive opens/parses it, never do that per frame.
     quicklook_archive: Option<(PathBuf, Result<Vec<String>, String>)>,
     pinned: HashSet<PathBuf>,
+    closed_tabs: Vec<PathBuf>,
     archive_cache: Option<(PathBuf, Vec<archive::ArchiveEntry>)>,
     recent: Vec<PathBuf>,
     favorites: Vec<PathBuf>,
@@ -1577,6 +1594,7 @@ impl App {
             quicklook: None,
             quicklook_archive: None,
             pinned: HashSet::new(),
+            closed_tabs: Vec::new(),
             archive_cache: None,
             recent: tools::load_recent(),
             favorites: tools::load_favorites(),
@@ -2375,7 +2393,9 @@ impl App {
         if self.tabs.len() <= 1 || idx >= self.tabs.len() {
             return;
         }
-        self.tabs.remove(idx);
+        let removed = self.tabs.remove(idx);
+        self.closed_tabs.push(removed.cwd);
+        if self.closed_tabs.len() > 20 { self.closed_tabs.remove(0); }
         if idx == self.active_tab {
             self.active_tab = self.active_tab.min(self.tabs.len() - 1);
             let tab = self.tabs[self.active_tab].clone();
@@ -3670,6 +3690,12 @@ impl App {
         }
         if ctrl && pressed(egui::Key::F) {
             self.focus_filter = true;
+            return;
+        }
+        if ctrl && shift && pressed(egui::Key::T) {
+            if let Some(p) = self.closed_tabs.pop() {
+                self.new_tab(p);
+            }
             return;
         }
         if ctrl && pressed(egui::Key::T) {
@@ -6506,7 +6532,7 @@ impl App {
                         );
                         dialog_focus_select(ctx, &resp, edit_id, 0, stem_len(&text));
                         ui.add_space(8.0);
-                        ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
                                 .add(
                                     egui::Button::new(
@@ -6550,7 +6576,7 @@ impl App {
                                                     self.refresh_sel_stats();
                                                 }
                                                 Err(e) => self.toast(
-                                                    format!("Rename failed: {e}"),
+                                                    format!("Rename failed: {}", friendly_error(&e)),
                                                     ToastKind::Error,
                                                 ),
                                             }
@@ -6588,7 +6614,7 @@ impl App {
                         );
                         dialog_focus_select(ctx, &resp, edit_id, 0, text.chars().count());
                         ui.add_space(8.0);
-                        ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
                                 .add(
                                     egui::Button::new(
@@ -6615,7 +6641,7 @@ impl App {
                                             });
                                         }
                                         Err(e) => self.toast(
-                                            format!("Create failed: {e}"),
+                                            format!("Create failed: {}", friendly_error(&e)),
                                             ToastKind::Error,
                                         ),
                                     }
@@ -6651,7 +6677,7 @@ impl App {
                         );
                         dialog_focus_select(ctx, &resp, edit_id, 0, stem_len(&text));
                         ui.add_space(8.0);
-                        ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
                                 .add(
                                     egui::Button::new(
@@ -6684,7 +6710,7 @@ impl App {
                                                 });
                                             }
                                             Err(e) => self.toast(
-                                                format!("Create failed: {e}"),
+                                                format!("Create failed: {}", friendly_error(&e)),
                                                 ToastKind::Error,
                                             ),
                                         }
