@@ -5207,6 +5207,10 @@ impl eframe::App for App {
                 split_mb: "100".to_string(),
             };
         }
+        if self.screenshot.is_some() && std::env::var_os("ASTRO_DEMO_CONNECT").is_some()
+            && matches!(self.dialog, Dialog::None) {
+            self.dialog = Dialog::ConnectServer { text: "smb://".to_string() };
+        }
         // Demo tabs only (screenshot proof, no dialog).
         if self.screenshot.is_some() && std::env::var_os("ASTRO_DEMO_TABS").is_some() && self.tabs.len() < 3 {
             let home = home_dir();
