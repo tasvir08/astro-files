@@ -2492,6 +2492,10 @@ impl App {
     /// explicit: dropped/conflict-retry paths must paste exactly those
     /// files — never whatever the system clipboard happens to hold.
     fn do_paste_explicit(&mut self, dest_dir: PathBuf, mode: u8, explicit: Option<(Vec<PathBuf>, bool)>) {
+        if self.op_ctl.is_some() {
+            self.toast("Wait for the current copy to finish", ToastKind::Info);
+            return;
+        }
         if parse_archive_loc(&dest_dir).is_some() {
             self.toast("Archives are read-only — extract first", ToastKind::Info);
             return;
