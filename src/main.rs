@@ -7628,10 +7628,10 @@ impl App {
                     .resizable(false)
                     .movable(true)
                     .default_pos(ctx.screen_rect().center() - egui::vec2(210.0, 85.0))
-                    .fixed_size([420.0, 170.0])
+                    .default_size([420.0, 175.0]).max_size([420.0, 175.0])
                     .open(&mut open)
                     .show(ctx, |ui| {
-                        ui.set_min_width(380.0); ui.set_max_width(380.0);
+                        ui.set_min_width(380.0); ui.set_max_width(380.0); ui.set_max_height(120.0);
                         ui.label(format!(
                             "Permanently delete {} item(s)? This cannot be undone.",
                             paths.len()
