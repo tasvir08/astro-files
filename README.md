@@ -1,4 +1,4 @@
-# Astro Files 2.5.0
+# Astro Files 2.5.1
 
 An extremely fast, clean alternative file manager for Linux Mint.
 Native Rust desktop app (egui) — not a web page, no Electron, one small binary.
@@ -13,8 +13,8 @@ Small icon toolbar with tooltips — no big labeled buttons, no clutter text.
 
 ## Install on Mint (easiest)
 
-1. Download `astro-files_2.5.0_amd64.deb`
-2. Double-click it and click **Install** (or: `sudo apt install ./astro-files_2.5.0_amd64.deb`)
+1. Download `astro-files_2.5.1_amd64.deb`
+2. Double-click it and click **Install** (or: `sudo apt install ./astro-files_2.5.1_amd64.deb`)
 3. Open **Astro Files** from your application menu.
 
 Alternative (no sudo): unzip `astro-files.zip`, then run `./install.sh`.
@@ -27,6 +27,21 @@ If needed: `sudo apt install libxkbcommon-x11-0 libxcb-xkb1 libgl1 libx11-6`
 The binary was built on Ubuntu 24.04, so it runs on current/newest Mint
 releases (glibc 2.39+). On much older Mint versions, build from source:
 install Rust from https://rustup.rs, then `cargo build --release`.
+
+## What's new in 2.5.1
+
+- **Undo where you need it**: toasts for trash/move/copy show an Undo
+  button; copy-paste is undoable; redo stack no longer resurrects
+  stale actions; error toasts stay readable longer.
+- **Rename selects the name** (not the extension), dialog fields
+  focus once so Tab works.
+- **Tab right-click menu**: Pin/Unpin, Close, Close other tabs;
+  close × only on active/hovered tab.
+- **Settings menu**: aligned check column, no blue-block rows.
+- **Drag files in** from Nemo/desktop to copy them here.
+- Deep breadcrumb paths collapse the middle; empty states show only
+  relevant buttons; status path truncates from the left.
+- 118 tests.
 
 ## What's new in 2.5.0
 

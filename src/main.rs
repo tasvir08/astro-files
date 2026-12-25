@@ -1125,6 +1125,12 @@ fn expand_tilde(s: &str) -> PathBuf {
     }
 }
 
+fn truncate_left(s: &str, max_chars: usize) -> String {
+    let n = s.chars().count();
+    if n <= max_chars { return s.to_string(); }
+    let tail: String = s.chars().skip(n - max_chars + 1).collect();
+    format!("…{tail}")
+}
 fn truncate_to(s: &str, max_chars: usize) -> String {
     if s.chars().count() <= max_chars {
         s.to_string()
@@ -1255,6 +1261,14 @@ struct Toast {
     text: String,
     kind: ToastKind,
     born: Instant,
+    undoable: bool,
+}
+impl Toast {
+    fn life_secs(&self) -> f32 {
+        if self.kind == ToastKind::Error { 10.0 }
+        else if self.undoable { 8.0 }
+        else { 3.6 }
+    }
 }
 
 enum ThumbState {
@@ -1508,10 +1522,14 @@ impl App {
     }
 
     fn toast(&mut self, text: impl Into<String>, kind: ToastKind) {
+        self.toast_undoable(text, kind, false);
+    }
+    fn toast_undoable(&mut self, text: impl Into<String>, kind: ToastKind, undoable: bool) {
         self.toasts.push(Toast {
             text: text.into(),
             kind,
             born: Instant::now(),
+            undoable,
         });
         if self.toasts.len() > 4 {
             self.toasts.remove(0);
@@ -1851,10 +1869,11 @@ impl App {
                         continue;
                     }
                     match error {
-                        None => self.toast(label, ToastKind::Ok),
+                        None => self.toast_undoable(label, ToastKind::Ok, undo.is_some()),
                         Some(e) => self.toast(format!("{label}: {e}"), ToastKind::Error),
                     }
                     if let Some(u) = undo {
+                        self.redo_stack.clear();
                         self.undo_stack.push(u);
                         if self.undo_stack.len() > 20 {
                             self.undo_stack.remove(0);
@@ -2013,7 +2032,7 @@ impl App {
         }
         // Expire toasts.
         self.toasts
-            .retain(|t| t.born.elapsed() < Duration::from_millis(3600));
+            .retain(|t| t.born.elapsed().as_secs_f32() < t.life_secs());
         if !self.toasts.is_empty() || self.op_label.is_some() {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
@@ -2505,9 +2524,14 @@ impl App {
                     format!("{} {done} item(s) into {}", if cut { "Moved" } else { "Pasted" }, dest_dir.display())
                 },
                 error: if errors.is_empty() { None } else { Some(errors.join("; ")) },
-                undo: if cut && !cancelled && errors.is_empty() {
+                undo: if cancelled {
+                    None
+                } else if cut {
                     Some(Undo::Move { pairs: pairs.clone() })
-                } else { None },
+                } else {
+                    // Copy is undoable: undo moves the copies to Trash.
+                    Some(Undo::Created { paths: pairs.iter().map(|(_, d)| d.clone()).collect() })
+                },
                 refresh: true,
             });
             // Progress box is gone now. Optional hash verify runs
@@ -2601,7 +2625,7 @@ impl App {
             Undo::Rename { from, to } => Undo::Rename { from: to.clone(), to: from.clone() },
             Undo::Move { pairs } => Undo::Move { pairs: pairs.iter().map(|(a, b)| (b.clone(), a.clone())).collect() },
             // Created execution = trash; Trash execution = restore.
-            Undo::Created { paths } => if redo { Undo::Trash { originals: paths.clone() } } else { Undo::Created { paths: paths.clone() } },
+            Undo::Created { paths } => Undo::Trash { originals: paths.clone() },
             Undo::Trash { originals } => Undo::Created { paths: originals.clone() },
             Undo::BulkRename { pairs } => Undo::BulkRename { pairs: pairs.iter().map(|(a, b)| (b.clone(), a.clone())).collect() },
         };
@@ -4151,6 +4175,14 @@ impl eframe::App for App {
         }
         self.poll_messages(ctx);
         self.maybe_watch(ctx);
+        // Files dragged in from Nemo/desktop/another app: copy here.
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect()
+        });
+        if !dropped.is_empty() {
+            let dest = self.cwd.clone();
+            self.do_drop(dropped, dest, true);
+        }
         // As-you-type instant search (debounced 120 ms).
         if let Some(at) = self.filter_changed_at {
             if at.elapsed() > Duration::from_millis(120) {
@@ -4266,6 +4298,7 @@ impl eframe::App for App {
                     let mut switch_to: Option<usize> = None;
                     let mut close_idx: Option<usize> = None;
                     let mut pin_idx: Option<usize> = None;
+                    let mut close_others_idx: Option<usize> = None;
                     for (i, label) in tab_labels.iter().enumerate() {
                         let active = i == self.active_tab;
                         let pinned = self.tabs.get(i).map(|t| self.pinned.contains(&t.cwd)).unwrap_or(false);
@@ -4298,7 +4331,7 @@ impl eframe::App for App {
                             egui::FontId::proportional(13.0),
                             if active { pal.text } else { pal.muted },
                         );
-                        if show_close {
+                        if show_close && (active || hovered) {
                             let cc = egui::pos2(rect.right() - 14.0, rect.center().y);
                             let close_rect = egui::Rect::from_center_size(cc, egui::vec2(20.0, 20.0));
                             if resp.hover_pos().map(|pos| close_rect.contains(pos)).unwrap_or(false) {
@@ -4316,8 +4349,21 @@ impl eframe::App for App {
                         } else if resp.clicked() {
                             switch_to = Some(i);
                         }
-                        if resp.middle_clicked() && self.tabs.len() > 1 { close_idx = Some(i); }
-                        if resp.secondary_clicked() { pin_idx = Some(i); }
+                        if resp.middle_clicked() && self.tabs.len() > 1 && !pinned { close_idx = Some(i); }
+                        resp.context_menu(|ui| {
+                            if ui.button(if pinned { "Unpin tab" } else { "Pin tab" }).clicked() {
+                                pin_idx = Some(i);
+                                ui.close_menu();
+                            }
+                            if self.tabs.len() > 1 && ui.button("Close tab").clicked() {
+                                close_idx = Some(i);
+                                ui.close_menu();
+                            }
+                            if self.tabs.len() > 1 && ui.button("Close other tabs").clicked() {
+                                close_others_idx = Some(i);
+                                ui.close_menu();
+                            }
+                        });
                         let _ = resp.on_hover_text(self.tabs.get(i).map(|t| t.cwd.display().to_string()).unwrap_or_default());
                     }
                     // New-tab + : 32px square centred in the 34px tab row.
@@ -4338,7 +4384,15 @@ impl eframe::App for App {
                             self.save_session_now();
                         }
                     }
-                    if let Some(i) = close_idx { self.close_tab(i); }
+                    if let Some(i) = close_others_idx {
+                        let keep = self.tabs[i].clone();
+                        self.tabs = vec![keep.clone()];
+                        self.active_tab = 0;
+                        self.back = keep.back.clone();
+                        self.forward = keep.forward.clone();
+                        self.navigate_no_history(keep.cwd.clone());
+                        self.save_session_now();
+                    } else if let Some(i) = close_idx { self.close_tab(i); }
                     else if let Some(i) = switch_to { self.switch_tab(i); }
                     });
             });
@@ -4453,6 +4507,15 @@ impl eframe::App for App {
                                         crumbs.push((label, acc.clone()));
                                     }
                                 }
+                            }
+                            // Deep path: collapse middle so the current
+                            // folder (last crumb) is always visible.
+                            if crumbs.len() > 5 {
+                                let n = crumbs.len();
+                                let mut collapsed = vec![crumbs[0].clone()];
+                                collapsed.push(("…".to_string(), crumbs[n - 4].1.clone()));
+                                collapsed.extend_from_slice(&crumbs[n - 3..]);
+                                crumbs = collapsed;
                             }
                             egui::ScrollArea::horizontal()
                                 .id_salt("crumbs")
@@ -4584,9 +4647,26 @@ impl eframe::App for App {
                             ui.add_space(4.0);
                             ui.label(egui::RichText::new(title).size(11.0).strong().color(pal.faint));
                         };
+                        // Painted rows: fixed check column, labels always
+                        // aligned, no full-width blue blocks.
                         let toggle = |ui: &mut egui::Ui, on: bool, label: &str| -> bool {
-                            let text = if on { format!("✓  {label}") } else { format!("    {label}") };
-                            ui.add_sized([252.0, 28.0], egui::SelectableLabel::new(on, text)).clicked()
+                            let (rect, resp) = ui.allocate_exact_size(
+                                egui::vec2(252.0, 30.0), egui::Sense::click());
+                            if resp.hovered() {
+                                ui.painter().rect_filled(rect, 7.0, pal.hover);
+                            }
+                            if on {
+                                ui.painter().text(
+                                    egui::pos2(rect.left() + 12.0, rect.center().y),
+                                    egui::Align2::LEFT_CENTER, "✓",
+                                    egui::FontId::proportional(13.0), pal.accent_soft);
+                            }
+                            ui.painter().text(
+                                egui::pos2(rect.left() + 34.0, rect.center().y),
+                                egui::Align2::LEFT_CENTER, label,
+                                egui::FontId::proportional(13.5),
+                                if on { pal.text } else { pal.muted });
+                            resp.clicked()
                         };
                         section(ui, "APPEARANCE");
                         if toggle(ui, self.settings.dark, "Dark theme") { self.settings.dark = true; changed = true; }
@@ -4613,15 +4693,15 @@ impl eframe::App for App {
                             self.default_fm_cache = extras::default_fm();
                         }
                         let is_default_fm = self.default_fm_cache.as_deref() == Some("astro-files.desktop");
-                        for (label, act) in [
-                            (if is_default_fm { "✓  Default file manager" } else { "    Make default file manager" }, Act::ToggleDefaultFm),
-                            ("    Disk usage here", Act::DiskUsage),
-                            ("    Bulk rename selected", Act::BulkRename),
-                            ("    Command palette", Act::Palette),
-                            ("    Speed test", Act::Benchmark),
-                            ("    Keyboard shortcuts", Act::Help),
+                        for (label, act, on) in [
+                            (if is_default_fm { "Default file manager" } else { "Make default file manager" }, Act::ToggleDefaultFm, is_default_fm),
+                            ("Disk usage here", Act::DiskUsage, false),
+                            ("Bulk rename selected", Act::BulkRename, false),
+                            ("Command palette", Act::Palette, false),
+                            ("Speed test", Act::Benchmark, false),
+                            ("Keyboard shortcuts", Act::Help, false),
                         ] {
-                            if ui.add_sized([252.0, 28.0], egui::SelectableLabel::new(false, label)).clicked() {
+                            if toggle(ui, on, label) {
                                 acts.borrow_mut().push(act);
                                 ui.close_menu();
                             }
@@ -4728,7 +4808,7 @@ impl eframe::App for App {
                                 );
                             });
                         ui.label(
-                            egui::RichText::new(truncate_to(
+                            egui::RichText::new(truncate_left(
                                 &self.cwd.display().to_string(),
                                 52,
                             ))
@@ -4996,16 +5076,17 @@ impl eframe::App for App {
         // ---- Toasts -------------------------------------------------------
         if !self.toasts.is_empty() {
             egui::Area::new(egui::Id::new("toasts"))
-                .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-16.0, -48.0))
+                .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-16.0, if self.op_ctl.is_some() { -190.0 } else { -48.0 }))
                 .order(egui::Order::Foreground)
                 .show(ctx, |ui| {
                     ui.vertical(|ui| {
                         for toast in &self.toasts {
                             let age = toast.born.elapsed().as_secs_f32();
+                            let life = toast.life_secs();
                             let alpha = if age < 0.18 {
                                 age / 0.18
-                            } else if age > 3.1 {
-                                ((3.6 - age) / 0.5).clamp(0.0, 1.0)
+                            } else if age > life - 0.5 {
+                                ((life - age) / 0.5).clamp(0.0, 1.0)
                             } else {
                                 1.0
                             };
@@ -5032,7 +5113,7 @@ impl eframe::App for App {
                                             egui::RichText::new(icon).color(color).strong(),
                                         );
                                         ui.label(
-                                            egui::RichText::new(truncate_to(&toast.text, 72))
+                                            egui::RichText::new(truncate_to(&toast.text, 64))
                                                 .size(13.0)
                                                 .color(lerp_color(
                                                     egui::Color32::TRANSPARENT,
@@ -5040,6 +5121,11 @@ impl eframe::App for App {
                                                     alpha,
                                                 )),
                                         );
+                                        if toast.undoable
+                                            && ui.button(egui::RichText::new("Undo").color(pal.accent_soft).strong()).clicked()
+                                        {
+                                            acts.borrow_mut().push(Act::Undo);
+                                        }
                                     });
                                 });
                             ui.add_space(6.0);
@@ -5609,7 +5695,7 @@ impl App {
                 (
                     "🔍",
                     "No matches found",
-                    "Try a shorter search, or search from a parent folder.",
+                    "Try a shorter search.",
                 )
             } else if !self.filter_text.is_empty() {
                 (
@@ -5650,12 +5736,8 @@ impl App {
             ui.add_space(4.0);
             ui.label(egui::RichText::new(sub).size(13.0).color(pal.muted));
             ui.add_space(14.0);
-            ui.horizontal(|ui| {
-                // Center the button row approximately.
-                let total_w = 330.0;
-                let pad = ((ui.available_width() - total_w) / 2.0).max(0.0);
-                ui.add_space(pad);
-                if !self.filter_text.is_empty() && ui.button("Clear filter").clicked() {
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center).with_main_align(egui::Align::Center), |ui| {
+                if !self.filter_text.is_empty() && ui.button(if self.searching { "Clear search" } else { "Clear filter" }).clicked() {
                     self.filter_text.clear();
                     if self.searching {
                         self.next_gen();
@@ -5665,16 +5747,20 @@ impl App {
                         self.refilter();
                     }
                 }
-                if !self.settings.hidden && ui.button("Show hidden files").clicked() {
+                if !self.settings.hidden && !self.searching
+                    && self.entries.iter().any(|e| e.hidden)
+                    && ui.button("Show hidden files").clicked() {
                     self.settings.hidden = true;
                     save_settings(&self.settings);
                     self.refilter();
                 }
-                if ui.button("+ New folder").clicked() {
-                    acts.borrow_mut().push(Act::NewFolder);
-                }
-                if ui.button("+ New file").clicked() {
-                    acts.borrow_mut().push(Act::NewFile);
+                if !self.searching && self.filter_text.is_empty() {
+                    if ui.button("New folder").clicked() {
+                        acts.borrow_mut().push(Act::NewFolder);
+                    }
+                    if ui.button("New file").clicked() {
+                        acts.borrow_mut().push(Act::NewFile);
+                    }
                 }
             });
         });
@@ -6230,6 +6316,29 @@ impl App {
 // Dialogs
 // ---------------------------------------------------------------------------
 
+/// Focus a dialog text field once (not every frame, so Tab works)
+/// and select [start, end) chars — rename selects the stem.
+fn dialog_focus_select(ctx: &egui::Context, resp: &egui::Response, id: egui::Id, start: usize, end: usize) {
+    if ctx.memory(|m| m.focused()).is_none() {
+        resp.request_focus();
+    }
+    if resp.gained_focus() {
+        let mut state = egui::widgets::text_edit::TextEditState::load(ctx, id).unwrap_or_default();
+        state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+            egui::text::CCursor::new(start),
+            egui::text::CCursor::new(end),
+        )));
+        state.store(ctx, id);
+    }
+}
+fn stem_len(name: &str) -> usize {
+    let stem = name.rsplit_once('.')
+        .filter(|(a, _)| !a.is_empty())
+        .map(|(a, _)| a)
+        .unwrap_or(name);
+    stem.chars().count()
+}
+
 impl App {
     fn show_dialog(&mut self, ctx: &egui::Context) {
         let pal = self.pal();
@@ -6247,11 +6356,13 @@ impl App {
                     .open(&mut open)
                     .show(ctx, |ui| {
                         ui.set_min_width(340.0);
+                        let edit_id = egui::Id::new("rename_edit");
                         let resp = ui.add_sized(
                             [340.0, 34.0],
-                            egui::TextEdit::singleline(&mut text),
+                            egui::TextEdit::singleline(&mut text).id(edit_id)
+                                .vertical_align(egui::Align::Center),
                         );
-                        resp.request_focus();
+                        dialog_focus_select(ctx, &resp, edit_id, 0, stem_len(&text));
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {
                             if ui
@@ -6283,6 +6394,7 @@ impl App {
                                                         format!("Renamed to {new_name}"),
                                                         ToastKind::Ok,
                                                     );
+                                                    self.redo_stack.clear();
                                                     self.undo_stack.push(Undo::Rename {
                                                         from: path.clone(),
                                                         to: dst.clone(),
@@ -6326,11 +6438,13 @@ impl App {
                     .open(&mut open)
                     .show(ctx, |ui| {
                         ui.set_min_width(340.0);
+                        let edit_id = egui::Id::new("newfolder_edit");
                         let resp = ui.add_sized(
                             [340.0, 34.0],
-                            egui::TextEdit::singleline(&mut text),
+                            egui::TextEdit::singleline(&mut text).id(edit_id)
+                                .vertical_align(egui::Align::Center),
                         );
-                        resp.request_focus();
+                        dialog_focus_select(ctx, &resp, edit_id, 0, text.chars().count());
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {
                             if ui
@@ -6353,6 +6467,7 @@ impl App {
                                                 format!("Created folder {name}"),
                                                 ToastKind::Ok,
                                             );
+                                            self.redo_stack.clear();
                                             self.undo_stack.push(Undo::Created {
                                                 paths: vec![target],
                                             });
@@ -6386,11 +6501,13 @@ impl App {
                     .open(&mut open)
                     .show(ctx, |ui| {
                         ui.set_min_width(340.0);
+                        let edit_id = egui::Id::new("newfile_edit");
                         let resp = ui.add_sized(
                             [340.0, 34.0],
-                            egui::TextEdit::singleline(&mut text),
+                            egui::TextEdit::singleline(&mut text).id(edit_id)
+                                .vertical_align(egui::Align::Center),
                         );
-                        resp.request_focus();
+                        dialog_focus_select(ctx, &resp, edit_id, 0, stem_len(&text));
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {
                             if ui
@@ -6419,7 +6536,8 @@ impl App {
                                                     format!("Created file {name}"),
                                                     ToastKind::Ok,
                                                 );
-                                                self.undo_stack.push(Undo::Created {
+                                                self.redo_stack.clear();
+                                            self.undo_stack.push(Undo::Created {
                                                     paths: vec![target],
                                                 });
                                             }
@@ -6643,8 +6761,9 @@ impl App {
                         ui.set_min_width(560.0);
                         ui.label(egui::RichText::new("Pattern: {n}  {n:03}  {name}  {ext}  {parent}").size(12.0).color(pal.muted));
                         ui.add_space(6.0);
-                        let resp = ui.add_sized([560.0, 34.0], egui::TextEdit::singleline(&mut pattern).vertical_align(egui::Align::Center));
-                        resp.request_focus();
+                        let edit_id = egui::Id::new("bulk_edit");
+                        let resp = ui.add_sized([560.0, 34.0], egui::TextEdit::singleline(&mut pattern).id(edit_id).vertical_align(egui::Align::Center));
+                        dialog_focus_select(ctx, &resp, edit_id, 0, pattern.chars().count());
                         ui.add_space(8.0);
                         let plan = extras::bulk_rename_plan(&paths, &pattern);
                         let has_errors = plan.iter().any(|(_, _, e)| e.is_some());
@@ -6671,7 +6790,8 @@ impl App {
                                             if let Some(c) = self.tags.remove(a) { self.tags.insert(b.clone(), c); }
                                         }
                                         extras::save_tags(&self.tags);
-                                        self.undo_stack.push(Undo::BulkRename { pairs: done });
+                                        self.redo_stack.clear();
+                                                    self.undo_stack.push(Undo::BulkRename { pairs: done });
                                         self.toast(format!("Renamed {} items", paths.len()), ToastKind::Ok);
                                     }
                                     Err(e) => self.toast(format!("Bulk rename failed: {e}"), ToastKind::Error),
@@ -7307,6 +7427,13 @@ mod tests {
         assert_eq!(kind_of(Path::new("/x/dir"), true), "Folder");
     }
 
+    #[test]
+    fn stem_selection_len() {
+        assert_eq!(stem_len("report.pdf"), 6);
+        assert_eq!(stem_len("archive.tar.gz"), 11);
+        assert_eq!(stem_len(".hidden"), 7);
+        assert_eq!(stem_len("noext"), 5);
+    }
     #[test]
     fn tab_width_equal_and_capped() {
         assert_eq!(tab_width(1240.0, 1), 208.0);
