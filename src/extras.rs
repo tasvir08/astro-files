@@ -1,0 +1,372 @@
+//! Bulk rename, git status, colour tags, session, bookmarks/mounts,
+//! trash restore, default-file-manager, grouping helpers.
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+// ---------- Bulk rename ----------
+pub fn bulk_rename_plan(paths: &[PathBuf], pattern: &str) -> Vec<(PathBuf, PathBuf, Option<String>)> {
+    // returns (src, dst, error)
+    let mut out = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let src_set: HashSet<PathBuf> = paths.iter().cloned().collect();
+    for (i, src) in paths.iter().enumerate() {
+        let name = src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let (stem, ext) = match name.rfind('.') {
+            Some(p) if p > 0 => (&name[..p], &name[p + 1..]),
+            _ => (name.as_str(), ""),
+        };
+        let parent_name = src.parent().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let mut new_name = pattern.to_string();
+        // {n:03} style first
+        loop {
+            let Some(start) = new_name.find("{n:") else { break };
+            let Some(end) = new_name[start..].find('}') else { break };
+            let spec = &new_name[start + 3..start + end];
+            let width: usize = spec.trim_start_matches('0').parse().unwrap_or(0);
+            let num = format!("{:0width$}", i + 1, width = width);
+            new_name = format!("{}{}{}", &new_name[..start], num, &new_name[start + end + 1..]);
+        }
+        new_name = new_name
+            .replace("{n}", &(i + 1).to_string())
+            .replace("{name}", stem)
+            .replace("{ext}", ext)
+            .replace("{parent}", &parent_name);
+        // If pattern has no {ext} and original had an extension and pattern
+        // doesn't already end with it, keep extension (Explorer-like).
+        if !pattern.contains("{ext}") && !ext.is_empty() && !new_name.ends_with(&format!(".{ext}")) {
+            new_name = format!("{new_name}.{ext}");
+        }
+        let dst = src.parent().map(|p| p.join(&new_name)).unwrap_or_else(|| PathBuf::from(&new_name));
+        let err = if new_name.is_empty() || new_name.contains('/') {
+            Some("invalid name".to_string())
+        } else if !seen.insert(dst.clone()) {
+            Some("duplicate in plan".to_string())
+        } else if dst.exists() && dst != *src && !src_set.contains(&dst) {
+            Some("already exists".to_string())
+        } else { None };
+        out.push((src.clone(), dst, err));
+    }
+    out
+}
+
+/// Two-phase rename (via temp names) so swaps/chains work. Returns pairs done.
+pub fn bulk_rename_execute(plan: &[(PathBuf, PathBuf, Option<String>)]) -> Result<Vec<(PathBuf, PathBuf)>, String> {
+    if plan.iter().any(|(_, _, e)| e.is_some()) { return Err("plan has collisions".into()); }
+    let mut temps: Vec<(PathBuf, PathBuf, PathBuf)> = Vec::new(); // src, tmp, dst
+    for (i, (src, dst, _)) in plan.iter().enumerate() {
+        if src == dst { continue; }
+        let tmp = src.with_file_name(format!(".astro-rename-{}-{i}", std::process::id()));
+        fs::rename(src, &tmp).map_err(|e| e.to_string())?;
+        temps.push((src.clone(), tmp, dst.clone()));
+    }
+    let mut done = Vec::new();
+    for (src, tmp, dst) in &temps {
+        fs::rename(tmp, dst).map_err(|e| e.to_string())?;
+        done.push((src.clone(), dst.clone()));
+    }
+    Ok(done)
+}
+
+// ---------- Git ----------
+#[derive(Clone, Default, Debug)]
+pub struct GitInfo {
+    pub root: PathBuf,
+    pub branch: String,
+    /// path -> status char (M/A/D/?/R), aggregated to folders too
+    pub status: HashMap<PathBuf, char>,
+}
+
+pub fn find_git_root(start: &Path) -> Option<PathBuf> {
+    let mut cur = Some(start);
+    while let Some(d) = cur {
+        if d.join(".git").exists() { return Some(d.to_path_buf()); }
+        cur = d.parent();
+    }
+    None
+}
+
+pub fn git_branch(root: &Path) -> String {
+    let head = root.join(".git/HEAD");
+    // worktree: .git is a file with gitdir: path
+    let head_path = if head.exists() { head } else {
+        let Ok(text) = fs::read_to_string(root.join(".git")) else { return String::new() };
+        let Some(dir) = text.trim().strip_prefix("gitdir:") else { return String::new() };
+        PathBuf::from(dir.trim()).join("HEAD")
+    };
+    let Ok(text) = fs::read_to_string(head_path) else { return String::new() };
+    let t = text.trim();
+    if let Some(b) = t.strip_prefix("ref: refs/heads/") { b.to_string() }
+    else { t.chars().take(7).collect() }
+}
+
+pub fn git_status(root: &Path) -> GitInfo {
+    let mut info = GitInfo { root: root.to_path_buf(), branch: git_branch(root), status: HashMap::new() };
+    let out = Command::new("git")
+        .args(["-C"]).arg(root)
+        .args(["--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=normal"])
+        .stderr(Stdio::null()).output();
+    let Ok(out) = out else { return info };
+    if !out.status.success() { return info; }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut entries = text.split('\0').peekable();
+    while let Some(entry) = entries.next() {
+        if entry.len() < 4 { continue; }
+        let code = entry.as_bytes();
+        let (x, y) = (code[0] as char, code[1] as char);
+        let rel = &entry[3..];
+        // rename/copy: next NUL field is orig path
+        if x == 'R' || x == 'C' { let _ = entries.next(); }
+        let ch = if x == '?' { '?' } else if x == 'A' || y == 'A' { 'A' }
+            else if x == 'D' || y == 'D' { 'D' } else if x == 'R' { 'R' } else { 'M' };
+        let full = root.join(rel.trim_end_matches('/'));
+        info.status.insert(full.clone(), ch);
+        // aggregate to ancestor folders up to root
+        let mut anc = full.parent().map(|p| p.to_path_buf());
+        while let Some(a) = anc {
+            if a == *root { info.status.entry(a).or_insert(ch); break; }
+            info.status.entry(a.clone()).or_insert(ch);
+            anc = a.parent().map(|p| p.to_path_buf());
+        }
+    }
+    info
+}
+
+// ---------- Colour tags (sidecar) ----------
+pub fn tags_path() -> PathBuf {
+    let base = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from)
+        .unwrap_or_else(|| crate::home_dir().join(".config"));
+    base.join("astro-files").join("tags.txt")
+}
+pub fn load_tags() -> HashMap<PathBuf, u8> {
+    let mut m = HashMap::new();
+    if let Ok(text) = fs::read_to_string(tags_path()) {
+        for line in text.lines() {
+            if let Some((c, p)) = line.split_once('\t') {
+                if let Ok(c) = c.parse::<u8>() { m.insert(PathBuf::from(p), c); }
+            }
+        }
+    }
+    m
+}
+pub fn save_tags(tags: &HashMap<PathBuf, u8>) {
+    let path = tags_path();
+    if let Some(p) = path.parent() { let _ = fs::create_dir_all(p); }
+    let text: String = tags.iter().map(|(p, c)| format!("{c}\t{}\n", p.display())).collect();
+    let _ = fs::write(path, text);
+}
+pub const TAG_COLORS: [(u8, &str, (u8, u8, u8)); 6] = [
+    (1, "Green", (0x35, 0xc2, 0x6e)),
+    (2, "Blue", (0x4a, 0x90, 0xd9)),
+    (3, "Orange", (0xe0, 0x8a, 0x3d)),
+    (4, "Red", (0xd6, 0x45, 0x41)),
+    (5, "Yellow", (0xd9, 0xb8, 0x3d)),
+    (6, "Teal", (0x3d, 0xb8, 0xc9)),
+];
+
+// ---------- Session (tabs + pinned) ----------
+pub fn session_path() -> PathBuf {
+    let base = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from)
+        .unwrap_or_else(|| crate::home_dir().join(".config"));
+    base.join("astro-files").join("session.txt")
+}
+/// lines: tab<TAB>path, pinned<TAB>path, active<TAB>n, dual<TAB>0/1, pane2<TAB>path
+pub fn save_session(tabs: &[PathBuf], pinned: &HashSet<PathBuf>, active: usize, dual: bool, pane2: &Path) {
+    let path = session_path();
+    if let Some(p) = path.parent() { let _ = fs::create_dir_all(p); }
+    let mut s = String::new();
+    for t in tabs { s.push_str(&format!("tab\t{}\n", t.display())); }
+    for t in tabs { if pinned.contains(t) { s.push_str(&format!("pinned\t{}\n", t.display())); } }
+    s.push_str(&format!("active\t{active}\ndual\t{}\npane2\t{}\n", dual as u8, pane2.display()));
+    let _ = fs::write(path, s);
+}
+pub fn load_session() -> Option<(Vec<PathBuf>, HashSet<PathBuf>, usize, bool, Option<PathBuf>)> {
+    let text = fs::read_to_string(session_path()).ok()?;
+    let mut tabs = Vec::new(); let mut pinned = HashSet::new();
+    let mut active = 0usize; let mut dual = false; let mut pane2 = None;
+    for line in text.lines() {
+        let Some((k, v)) = line.split_once('\t') else { continue };
+        match k {
+            "tab" => { let p = PathBuf::from(v); if p.is_dir() { tabs.push(p); } }
+            "pinned" => { pinned.insert(PathBuf::from(v)); }
+            "active" => active = v.parse().unwrap_or(0),
+            "dual" => dual = v == "1",
+            "pane2" => { let p = PathBuf::from(v); if p.is_dir() { pane2 = Some(p); } }
+            _ => {}
+        }
+    }
+    if tabs.is_empty() { None } else { Some((tabs, pinned, active.min(usize::MAX), dual, pane2)) }
+}
+
+// ---------- GTK bookmarks + mounts ----------
+pub fn gtk_bookmarks() -> Vec<(String, PathBuf)> {
+    let path = crate::home_dir().join(".config/gtk-3.0/bookmarks");
+    let mut out = Vec::new();
+    if let Ok(text) = fs::read_to_string(path) {
+        for line in text.lines() {
+            let line = line.trim();
+            let Some(rest) = line.strip_prefix("file://") else { continue };
+            let (uri, label) = match rest.split_once(' ') {
+                Some((u, l)) => (u, Some(l.trim().to_string())),
+                None => (rest, None),
+            };
+            let p = PathBuf::from(crate::percent_decode(uri));
+            if p.is_dir() {
+                let label = label.filter(|l| !l.is_empty()).unwrap_or_else(|| {
+                    p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string())
+                });
+                out.push((label, p));
+            }
+        }
+    }
+    out
+}
+
+pub fn mounts() -> Vec<(String, PathBuf)> {
+    // /proc/mounts: show user/removable mounts under /media, /run/media, /mnt
+    let mut out = Vec::new();
+    if let Ok(text) = fs::read_to_string("/proc/mounts") {
+        for line in text.lines() {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            if cols.len() < 3 { continue; }
+            let mp = cols[1].replace("\\040", " ");
+            let fstype = cols[2];
+            if matches!(fstype, "proc"|"sysfs"|"devtmpfs"|"tmpfs"|"cgroup"|"cgroup2"|"devpts"|"mqueue"|"securityfs"|"debugfs"|"tracefs"|"fusectl"|"configfs"|"pstore"|"bpf"|"hugetlbfs"|"autofs"|"binfmt_misc"|"efivarfs"|"ramfs"|"squashfs") { continue; }
+            if mp.starts_with("/media/") || mp.starts_with("/run/media/") || mp.starts_with("/mnt/") {
+                let label = Path::new(&mp).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or(mp.clone());
+                out.push((label, PathBuf::from(mp)));
+            }
+        }
+    }
+    out.sort(); out.dedup();
+    out
+}
+
+// ---------- Trash restore ----------
+#[derive(Clone, Debug)]
+pub struct TrashItem { pub name: String, pub original: PathBuf, pub trashed_path: PathBuf, pub info_path: PathBuf, pub deletion_date: String }
+pub fn trash_items() -> Vec<TrashItem> {
+    let base = crate::home_dir().join(".local/share/Trash");
+    let mut out = Vec::new();
+    if let Ok(rd) = fs::read_dir(base.join("info")) {
+        for e in rd.flatten() {
+            let info_path = e.path();
+            let fname = e.file_name().to_string_lossy().into_owned();
+            let Some(name) = fname.strip_suffix(".trashinfo") else { continue };
+            let Ok(text) = fs::read_to_string(&info_path) else { continue };
+            let mut original = None; let mut date = String::new();
+            for line in text.lines() {
+                if let Some(v) = line.strip_prefix("Path=") { original = Some(PathBuf::from(crate::percent_decode(v.trim()))); }
+                if let Some(v) = line.strip_prefix("DeletionDate=") { date = v.trim().to_string(); }
+            }
+            if let Some(original) = original {
+                out.push(TrashItem { name: name.to_string(), original, trashed_path: base.join("files").join(name), info_path, deletion_date: date });
+            }
+        }
+    }
+    out.sort_by(|a, b| b.deletion_date.cmp(&a.deletion_date));
+    out
+}
+pub fn restore_trash(item: &TrashItem) -> Result<PathBuf, String> {
+    if !item.trashed_path.exists() && item.trashed_path.symlink_metadata().is_err() {
+        return Err("trashed file missing".into());
+    }
+    if let Some(p) = item.original.parent() { fs::create_dir_all(p).map_err(|e| e.to_string())?; }
+    let dest = if item.original.exists() || item.original.symlink_metadata().is_ok() {
+        crate::unique_dest(item.original.parent().unwrap_or(Path::new("/")), &item.original.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| item.name.clone()))
+    } else { item.original.clone() };
+    crate::move_path(&item.trashed_path, &dest)?;
+    let _ = fs::remove_file(&item.info_path);
+    Ok(dest)
+}
+/// Restore most recently trashed items whose original path is in `originals`
+/// (used for undo-trash). Returns count restored.
+pub fn restore_by_originals(originals: &[PathBuf]) -> usize {
+    let items = trash_items();
+    let mut n = 0;
+    for orig in originals {
+        // newest matching
+        if let Some(item) = items.iter().find(|i| &i.original == orig) {
+            if restore_trash(item).is_ok() { n += 1; }
+        }
+    }
+    n
+}
+
+// ---------- Default file manager ----------
+pub fn default_fm() -> Option<String> {
+    Command::new("xdg-mime").args(["query", "default", "inode/directory"]).output().ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+pub fn set_default_fm(make_default: bool) -> Result<String, String> {
+    let cfg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from)
+        .unwrap_or_else(|| crate::home_dir().join(".config"))
+        .join("astro-files").join("prev-default-fm.txt");
+    if make_default {
+        if let Some(prev) = default_fm() {
+            if prev != "astro-files.desktop" {
+                if let Some(p) = cfg.parent() { let _ = fs::create_dir_all(p); }
+                let _ = fs::write(&cfg, &prev);
+            }
+        }
+        let ok = Command::new("xdg-mime").args(["default", "astro-files.desktop", "inode/directory"])
+            .status().map(|s| s.success()).unwrap_or(false);
+        if ok { Ok("Astro Files is now the default file manager".into()) } else { Err("xdg-mime failed".into()) }
+    } else {
+        let prev = fs::read_to_string(&cfg).unwrap_or_else(|_| "nemo.desktop".into());
+        let prev = prev.trim();
+        let ok = Command::new("xdg-mime").args(["default", prev, "inode/directory"])
+            .status().map(|s| s.success()).unwrap_or(false);
+        if ok { Ok(format!("Default file manager restored to {prev}")) } else { Err("xdg-mime failed".into()) }
+    }
+}
+
+// ---------- Grouping ----------
+pub fn group_label(cat: crate::Cat, is_dir: bool) -> &'static str {
+    if is_dir { return "Folders"; }
+    match cat {
+        crate::Cat::Image => "Images", crate::Cat::Audio => "Audio", crate::Cat::Video => "Video",
+        crate::Cat::Archive => "Archives", crate::Cat::Pdf | crate::Cat::Doc => "Documents",
+        crate::Cat::Sheet => "Spreadsheets", crate::Cat::Slides => "Presentations",
+        crate::Cat::Code => "Code", crate::Cat::Exec => "Programs", crate::Cat::Link => "Links",
+        crate::Cat::Folder => "Folders", crate::Cat::File => "Files",
+    }
+}
+pub fn date_group(modified: Option<std::time::SystemTime>) -> &'static str {
+    let Some(t) = modified else { return "Older" };
+    let Ok(age) = t.elapsed() else { return "Today" };
+    let days = age.as_secs() / 86400;
+    match days { 0 => "Today", 1 => "Yesterday", 2..=7 => "This week", 8..=31 => "This month", _ => "Older" }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn bulk_rename_patterns_and_collisions() {
+        let base = std::env::temp_dir().join(format!("astro-bulk-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base); fs::create_dir_all(&base).unwrap();
+        let paths: Vec<PathBuf> = (0..3).map(|i| { let p = base.join(format!("photo{i}.jpg")); fs::write(&p, b"x").unwrap(); p }).collect();
+        let plan = bulk_rename_plan(&paths, "trip-{n:03}");
+        assert_eq!(plan[0].1.file_name().unwrap(), "trip-001.jpg");
+        assert_eq!(plan[2].1.file_name().unwrap(), "trip-003.jpg");
+        assert!(plan.iter().all(|(_, _, e)| e.is_none()));
+        let done = bulk_rename_execute(&plan).unwrap();
+        assert_eq!(done.len(), 3);
+        assert!(base.join("trip-002.jpg").exists());
+        // duplicate detection
+        let dup = bulk_rename_plan(&[base.join("trip-001.jpg"), base.join("trip-002.jpg")], "same");
+        assert!(dup[1].2.is_some());
+        // {name} {ext} {parent}
+        let p2 = bulk_rename_plan(&[base.join("trip-001.jpg")], "{parent}-{name}.{ext}");
+        assert!(p2[0].1.file_name().unwrap().to_string_lossy().contains("trip-001.jpg"));
+        let _ = fs::remove_dir_all(&base);
+    }
+    #[test]
+    fn trashinfo_parse_logic() {
+        // percent_decode integration used by trash restore
+        assert_eq!(crate::percent_decode("/home/u/My%20File.txt"), "/home/u/My File.txt");
+    }
+}
