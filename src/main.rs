@@ -426,6 +426,10 @@ enum Cat {
     Slides,
     Code,
     Exec,
+    Package,
+    Disk,
+    Font,
+    Text,
     Link,
     File,
 }
@@ -444,6 +448,10 @@ impl Cat {
             Cat::Slides => "📽",
             Cat::Code => "💻",
             Cat::Exec => "⚙",
+            Cat::Package => "⬢",
+            Cat::Disk => "◉",
+            Cat::Font => "A",
+            Cat::Text => "≡",
             Cat::Link => "🔗",
             Cat::File => "📄",
         }
@@ -461,6 +469,10 @@ impl Cat {
             Cat::Slides => rgb(0xc9, 0x7e, 0x52),
             Cat::Code => rgb(0x6f, 0xa3, 0xa8),
             Cat::Exec => rgb(0x8a, 0x8a, 0x92),
+            Cat::Package => rgb(0xb0, 0x6a, 0x5e),
+            Cat::Disk => rgb(0x7a, 0x8a, 0x94),
+            Cat::Font => rgb(0xa8, 0x8a, 0x6a),
+            Cat::Text => rgb(0x9a, 0x9a, 0xa2),
             Cat::Link => rgb(0x7a, 0xa8, 0x9c),
             Cat::File => rgb(0x8f, 0x8f, 0x96),
         }
@@ -678,20 +690,23 @@ fn category_of(path: &Path, is_dir: bool, is_symlink: bool) -> Cat {
         return Cat::Link;
     }
     match ext_lower(path).as_str() {
-        "png" | "jpg" | "jpeg" | "gif" | "bmp" | "svg" | "webp" | "ico" | "tif" | "tiff" => {
+        "png" | "jpg" | "jpeg" | "gif" | "bmp" | "svg" | "webp" | "ico" | "tif" | "tiff" | "heic" | "avif" | "raw" | "psd" | "xcf" => {
             Cat::Image
         }
-        "mp3" | "wav" | "flac" | "ogg" | "m4a" | "aac" | "opus" => Cat::Audio,
-        "mp4" | "mkv" | "avi" | "mov" | "webm" | "wmv" | "mpg" | "mpeg" => Cat::Video,
-        "zip" | "tar" | "gz" | "bz2" | "xz" | "7z" | "rar" | "zst" | "deb" | "rpm" | "iso"
-        | "img" => Cat::Archive,
+        "mp3" | "wav" | "flac" | "ogg" | "m4a" | "aac" | "opus" | "wma" | "mid" | "midi" => Cat::Audio,
+        "mp4" | "mkv" | "avi" | "mov" | "webm" | "wmv" | "mpg" | "mpeg" | "m4v" | "3gp" => Cat::Video,
+        "zip" | "tar" | "gz" | "bz2" | "xz" | "7z" | "rar" | "zst" | "tgz" | "lz4" | "cab" => Cat::Archive,
+        "deb" | "rpm" | "apk" | "msi" | "flatpak" | "snap" => Cat::Package,
+        "iso" | "img" | "dmg" | "vmdk" | "qcow2" => Cat::Disk,
+        "ttf" | "otf" | "woff" | "woff2" | "fon" => Cat::Font,
         "pdf" => Cat::Pdf,
-        "txt" | "md" | "log" | "rtf" | "odt" | "doc" | "docx" => Cat::Doc,
-        "xls" | "xlsx" | "ods" | "csv" => Cat::Sheet,
-        "ppt" | "pptx" | "odp" => Cat::Slides,
+        "txt" | "md" | "log" | "ini" | "cfg" | "conf" => Cat::Text,
+        "rtf" | "odt" | "doc" | "docx" | "epub" | "tex" => Cat::Doc,
+        "xls" | "xlsx" | "ods" | "csv" | "tsv" | "xlsm" => Cat::Sheet,
+        "ppt" | "pptx" | "odp" | "key" => Cat::Slides,
         "rs" | "py" | "js" | "ts" | "c" | "h" | "cpp" | "hpp" | "java" | "go" | "sh" | "html"
-        | "css" | "json" | "toml" | "yaml" | "yml" | "xml" => Cat::Code,
-        "exe" | "bin" | "appimage" | "run" => Cat::Exec,
+        | "css" | "json" | "toml" | "yaml" | "yml" | "xml" | "jsx" | "tsx" | "rb" | "php" | "swift" | "kt" | "lua" | "sql" | "lock" => Cat::Code,
+        "exe" | "bin" | "appimage" | "run" | "dll" | "so" | "dylib" | "com" | "bat" | "ps1" => Cat::Exec,
         _ => Cat::File,
     }
 }
@@ -704,7 +719,7 @@ fn is_text_ext(ext: &str) -> bool {
     matches!(
         ext,
         "txt" | "md" | "log" | "rs" | "py" | "js" | "ts" | "c" | "h" | "cpp" | "hpp" | "java"
-            | "go" | "sh" | "html" | "css" | "json" | "toml" | "yaml" | "yml" | "xml" | "csv"
+            | "go" | "sh" | "html" | "css" | "json" | "toml" | "yaml" | "yml" | "xml" | "jsx" | "tsx" | "rb" | "php" | "swift" | "kt" | "lua" | "sql" | "lock" | "csv"
             | "ini" | "cfg" | "conf" | "desktop" | "gitignore" | "svg" | ""
     )
 }
@@ -1630,6 +1645,54 @@ fn truncate_to(s: &str, max_chars: usize) -> String {
     }
 }
 
+
+/// Own painted symbol per file type — clear at small size, no emoji,
+/// no copied logos. Traditional shapes, calm colours.
+fn draw_cat_symbol(p: &egui::Painter, r: egui::Rect, cat: Cat, c: egui::Color32, dark: bool) {
+    let st = egui::Stroke::new((r.width() * 0.09).max(1.2), c);
+    let ctr = r.center();
+    match cat {
+        Cat::Image => { // mountain + sun
+            p.circle_filled(egui::pos2(r.left()+r.width()*0.72, r.top()+r.height()*0.28), r.width()*0.11, c);
+            p.add(egui::Shape::convex_polygon(vec![egui::pos2(r.left(),r.bottom()),egui::pos2(r.left()+r.width()*0.38,r.top()+r.height()*0.35),egui::pos2(r.left()+r.width()*0.62,r.bottom())], c, egui::Stroke::NONE));
+            p.add(egui::Shape::convex_polygon(vec![egui::pos2(r.left()+r.width()*0.45,r.bottom()),egui::pos2(r.left()+r.width()*0.78,r.top()+r.height()*0.5),egui::pos2(r.right(),r.bottom())], c, egui::Stroke::NONE));
+        }
+        Cat::Audio => { // note
+            p.line_segment([egui::pos2(ctr.x+r.width()*0.18,r.top()),egui::pos2(ctr.x+r.width()*0.18,r.bottom()-r.height()*0.18)], st);
+            p.line_segment([egui::pos2(ctr.x+r.width()*0.18,r.top()),egui::pos2(r.right(),r.top()+r.height()*0.18)], st);
+            p.circle_filled(egui::pos2(ctr.x, r.bottom()-r.height()*0.16), r.width()*0.18, c);
+        }
+        Cat::Video | Cat::Slides => { // play triangle
+            p.add(egui::Shape::convex_polygon(vec![egui::pos2(r.left()+r.width()*0.25,r.top()),egui::pos2(r.left()+r.width()*0.25,r.bottom()),egui::pos2(r.right(),ctr.y)], c, egui::Stroke::NONE));
+        }
+        Cat::Archive => { // zipper teeth
+            for i in 0..4 { let y=r.top()+r.height()*(0.12+0.22*i as f32);
+                p.rect_filled(egui::Rect::from_center_size(egui::pos2(ctr.x,y),egui::vec2(r.width()*0.34,r.height()*0.13)),1.5,c); }
+        }
+        Cat::Pdf => { p.text(ctr, egui::Align2::CENTER_CENTER, "PDF", egui::FontId::proportional(r.height()*0.42), c); }
+        Cat::Doc | Cat::Text => { for i in 0..3 { let y=r.top()+r.height()*(0.22+0.28*i as f32);
+            p.line_segment([egui::pos2(r.left(),y),egui::pos2(if i==2{r.left()+r.width()*0.65}else{r.right()},y)], st); } }
+        Cat::Sheet => { p.rect_stroke(r,2.0,st);
+            p.line_segment([egui::pos2(ctr.x,r.top()),egui::pos2(ctr.x,r.bottom())],st);
+            p.line_segment([egui::pos2(r.left(),ctr.y),egui::pos2(r.right(),ctr.y)],st); }
+        Cat::Code => { p.text(ctr, egui::Align2::CENTER_CENTER, "</>", egui::FontId::monospace(r.height()*0.5), c); }
+        Cat::Exec => { // gear-ish: ring + spokes
+            p.circle_stroke(ctr, r.width()*0.3, st); p.circle_filled(ctr, r.width()*0.1, c);
+            for a in 0..6 { let t=a as f32*std::f32::consts::PI/3.0;
+                p.line_segment([egui::pos2(ctr.x+t.cos()*r.width()*0.34,ctr.y+t.sin()*r.height()*0.34),
+                                egui::pos2(ctr.x+t.cos()*r.width()*0.48,ctr.y+t.sin()*r.height()*0.48)],st); } }
+        Cat::Package => { p.rect_stroke(r,2.0,st);
+            p.line_segment([egui::pos2(r.left(),r.top()+r.height()*0.32),egui::pos2(r.right(),r.top()+r.height()*0.32)],st);
+            p.line_segment([egui::pos2(ctr.x,r.top()),egui::pos2(ctr.x,r.top()+r.height()*0.32)],st); }
+        Cat::Disk => { p.circle_stroke(ctr,r.width()*0.46,st); p.circle_stroke(ctr,r.width()*0.16,st); }
+        Cat::Font => { p.text(ctr, egui::Align2::CENTER_CENTER, "A", egui::FontId::proportional(r.height()*0.85), c); }
+        Cat::Link => { p.circle_stroke(egui::pos2(r.left()+r.width()*0.32,ctr.y),r.width()*0.26,st);
+            p.circle_stroke(egui::pos2(r.right()-r.width()*0.32,ctr.y),r.width()*0.26,st); }
+        _ => { p.text(ctr, egui::Align2::CENTER_CENTER, "?", egui::FontId::proportional(r.height()*0.7), c); }
+    }
+    let _ = dark;
+}
+
 /// Draw a clean file-type badge: soft tinted rounded square + glyph.
 /// Folders get a drawn folder shape so they read instantly.
 fn draw_badge(painter: &egui::Painter, rect: egui::Rect, cat: Cat, dark: bool) {
@@ -1691,11 +1754,9 @@ fn draw_badge(painter: &egui::Painter, rect: egui::Rect, cat: Cat, dark: bool) {
             egui::vec2(page.width(), h * 0.17));
         painter.rect_filled(band, egui::Rounding {
             nw: 0.0, ne: 0.0, sw: 3.0, se: 3.0 }, color);
-        painter.text(
-            egui::pos2(page.center().x, page.top() + page.height() * 0.36),
-            egui::Align2::CENTER_CENTER, cat.glyph(),
-            egui::FontId::proportional(h * 0.30), color,
-        );
+        draw_cat_symbol(painter, egui::Rect::from_center_size(
+            egui::pos2(page.center().x, page.top() + page.height() * 0.34),
+            egui::vec2(w * 0.34, h * 0.34)), cat, color, dark);
     }
 }
 
@@ -1944,6 +2005,7 @@ struct App {
     thumb_queue: VecDeque<PathBuf>,
     thumb_active: usize,
     preview: Option<PreviewState>,
+    preview_anim: f32,
     watch_fingerprint: Option<u64>,
     watch_last_check: Instant,
     watch_pending: bool,
@@ -1999,6 +2061,7 @@ impl App {
             ("Desktop".to_string(), "🖥", home.join("Desktop")),
             ("Documents".to_string(), "📄", home.join("Documents")),
             ("Downloads".to_string(), "⬇", home.join("Downloads")),
+            ("Trash".to_string(), "🗑", home.join(".local/share/Trash/files")),
             ("Pictures".to_string(), "🖼", home.join("Pictures")),
             ("Music".to_string(), "🎵", home.join("Music")),
             ("Videos".to_string(), "🎬", home.join("Videos")),
@@ -2065,6 +2128,7 @@ impl App {
             thumb_queue: VecDeque::new(),
             thumb_active: 0,
             preview: None,
+            preview_anim: 0.0,
             watch_fingerprint: None,
             watch_last_check: Instant::now(),
             watch_pending: false,
@@ -4774,6 +4838,8 @@ impl App {
         let in_trash = entry.path.to_string_lossy().contains("/.local/share/Trash/");
         if in_trash {
             if item(ui, "Restore from Trash") { push(Act::RestoreTrash(entry.path.clone())); ui.close_menu(); }
+            if item(ui, "Delete permanently") { push(Act::Permanent); ui.close_menu(); }
+            if item(ui, "Empty Trash") { push(Act::EmptyTrash); ui.close_menu(); }
         } else if item(ui, "Move to Trash") { push(Act::Trash); ui.close_menu(); }
         if item(ui, "Properties") { push(Act::Properties(entry_idx)); ui.close_menu(); }
     }
@@ -5888,58 +5954,6 @@ impl eframe::App for App {
                 ui.add_space(4.0);
                 self.sidebar_row(ui, &pal, "💾", "Root (/)", PathBuf::from("/"), &acts);
 
-                // Trash row (special navigation + drop target)
-                {
-                    let trash_dir = home_dir().join(".local/share/Trash/files");
-                    let is_current = self.cwd == trash_dir;
-                    let (rect, resp) = ui.allocate_exact_size(
-                        egui::vec2(ui.available_width(), 36.0),
-                        egui::Sense::click(),
-                    );
-                    if is_current {
-                        ui.painter().rect_filled(rect, 9.0, pal.selected);
-                        let bar = egui::Rect::from_min_size(
-                            egui::pos2(rect.left() + 3.0, rect.top() + 8.0),
-                            egui::vec2(3.0, rect.height() - 16.0));
-                        ui.painter().rect_filled(bar, 1.5, pal.accent);
-                    } else if resp.hovered()
-                        || resp.dnd_hover_payload::<DragPayload>().is_some()
-                    {
-                        ui.painter().rect_filled(rect, 8.0, pal.hover);
-                    }
-                    let chip = egui::Rect::from_min_size(
-                        egui::pos2(rect.left() + 8.0, rect.center().y - 15.0),
-                        egui::vec2(30.0, 30.0));
-                    ui.painter().rect_filled(chip, 9.0, if is_current { pal.surface2 } else { pal.surface });
-                    ui.painter().text(chip.center(), egui::Align2::CENTER_CENTER, "🗑",
-                        egui::FontId::proportional(15.0), if is_current { pal.accent_soft } else { pal.muted });
-                    ui.painter().text(
-                        egui::pos2(rect.left() + 48.0, rect.center().y),
-                        egui::Align2::LEFT_CENTER,
-                        "Trash",
-                        egui::FontId::proportional(14.5),
-                        if is_current { pal.text } else { pal.muted },
-                    );
-                    if let Some(payload) = resp.dnd_release_payload::<DragPayload>() {
-                        // Dropping on Trash = trash those files.
-                        let paths = payload.paths.clone();
-                        let tx = self.tx.clone();
-                        std::thread::spawn(move || {
-                            let n = paths.len();
-                            let result = trash_paths(&paths);
-                            let _ = tx.send(Msg::OpDone {
-                                label: format!("Moved {n} item(s) to Trash"),
-                                error: result.err(),
-                                undo: None,
-                                refresh: true,
-                            });
-                        });
-                    }
-                    if resp.clicked() {
-                        acts.borrow_mut().push(Act::NavigateTrash);
-                    }
-                }
-
                     });
                 ui.add_space(8.0);
                 ui.separator();
@@ -5981,13 +5995,23 @@ impl eframe::App for App {
                 });
             });
 
-        // ---- Preview pane -------------------------------------------------
-        if self.settings.preview {
+        // ---- Preview pane: auto-slide on selection, hide on empty ----
+        let preview_target = if self.settings.preview && !self.selected.is_empty() { 1.0 } else { 0.0 };
+        if (self.preview_anim - preview_target).abs() > 0.001 {
+            let dt = ctx.input(|i| i.stable_dt).clamp(0.0, 0.05);
+            let step = dt / 0.18;
+            self.preview_anim = if preview_target > self.preview_anim {
+                (self.preview_anim + step).min(1.0)
+            } else { (self.preview_anim - step).max(0.0) };
+            ctx.request_repaint();
+        }
+        if self.preview_anim > 0.001 {
+            let pw = 296.0 * self.preview_anim;
             egui::SidePanel::right("preview")
-                .resizable(true)
-                .default_width(296.0)
-                .min_width(220.0)
-                .max_width(460.0)
+                .resizable(false)
+                .exact_width(pw)
+                .min_width(pw)
+                .max_width(pw)
                 .frame(
                     egui::Frame::none()
                         .fill(pal.sidebar)
@@ -7395,7 +7419,7 @@ impl App {
                                 .vertical_align(egui::Align::Center),
                         );
                         dialog_focus_select(ctx, &resp, edit_id, 0, stem_len(&text));
-                        ui.add_space(8.0);
+                        ui.add_space(6.0);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
                                 .add(
@@ -7599,10 +7623,11 @@ impl App {
                     .collapsible(false)
                     .resizable(false)
                     .movable(true)
-                    .default_pos(ctx.screen_rect().center() - egui::vec2(210.0, 150.0))
+                    .default_pos(ctx.screen_rect().center() - egui::vec2(210.0, 85.0))
+                    .fixed_size([420.0, 170.0])
                     .open(&mut open)
                     .show(ctx, |ui| {
-                        ui.set_min_width(380.0);
+                        ui.set_min_width(380.0); ui.set_max_width(380.0);
                         ui.label(format!(
                             "Permanently delete {} item(s)? This cannot be undone.",
                             paths.len()
@@ -9006,6 +9031,9 @@ mod tests {
         assert_eq!(category_of(Path::new("a.PDF"), false, false), Cat::Pdf);
         assert_eq!(category_of(Path::new("dir"), true, false), Cat::Folder);
         assert_eq!(category_of(Path::new("x"), false, true), Cat::Link);
+        for (f,c) in [("a.zip",Cat::Archive),("a.deb",Cat::Package),("a.iso",Cat::Disk),("a.ttf",Cat::Font),("a.txt",Cat::Text),("a.docx",Cat::Doc),("a.xlsx",Cat::Sheet),("a.pptx",Cat::Slides),("a.rs",Cat::Code),("a.exe",Cat::Exec),("a.mp3",Cat::Audio),("a.mp4",Cat::Video),("a.unknownext",Cat::File)] {
+            assert_eq!(category_of(Path::new(f), false, false), c, "{f}");
+        }
         assert!(is_image_ext("jpg"));
         assert!(is_image_ext("svg"));
         assert!(is_text_ext("md"));

@@ -413,7 +413,7 @@ pub fn group_label(cat: crate::Cat, is_dir: bool) -> &'static str {
         crate::Cat::Archive => "Archives", crate::Cat::Pdf | crate::Cat::Doc => "Documents",
         crate::Cat::Sheet => "Spreadsheets", crate::Cat::Slides => "Presentations",
         crate::Cat::Code => "Code", crate::Cat::Exec => "Programs", crate::Cat::Link => "Links",
-        crate::Cat::Folder => "Folders", crate::Cat::File => "Files",
+        crate::Cat::Folder => "Folders", crate::Cat::File => "Files", crate::Cat::Package => "Packages", crate::Cat::Disk => "Disk images", crate::Cat::Font => "Fonts", crate::Cat::Text => "Text",
     }
 }
 pub fn date_group(modified: Option<std::time::SystemTime>) -> &'static str {
