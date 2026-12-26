@@ -115,40 +115,44 @@ fn palette(dark: bool) -> Pal {
         // 3.0: darker neutral GREY shading, cool simple space.
         // No blue, no purple: silver-white accent on near-black greys.
         Pal {
-            bg: rgb(0x0b, 0x0b, 0x0d),
-            panel: rgb(0x12, 0x12, 0x14),
-            sidebar: rgb(0x0f, 0x0f, 0x11),
-            surface: rgb(0x17, 0x17, 0x1a),
-            surface2: rgb(0x1e, 0x1e, 0x22),
-            border: rgb(0x2e, 0x2e, 0x33),
-            text: rgb(0xec, 0xec, 0xf0),
-            muted: rgb(0xa8, 0xa8, 0xb0),
-            faint: rgb(0x9a, 0x9a, 0xa2),
-            accent: rgb(0xd8, 0xd8, 0xde),
-            accent_soft: rgb(0xec, 0xec, 0xf0),
-            on_accent: rgb(0x11, 0x11, 0x14),
-            hover: rgb(0x20, 0x20, 0x26),
-            selected: rgb(0x2a, 0x2a, 0x30),
-            danger: rgb(0xe0, 0x8a, 0x80),
+            // 3.0.2 layered dark grey: each layer visibly separate,
+            // not flat near-black. Still no blue, no purple.
+            bg: rgb(0x14, 0x14, 0x14),
+            panel: rgb(0x22, 0x22, 0x22),
+            sidebar: rgb(0x1b, 0x1b, 0x1b),
+            surface: rgb(0x2a, 0x2a, 0x2a),
+            surface2: rgb(0x37, 0x37, 0x37),
+            border: rgb(0x66, 0x66, 0x66),
+            text: rgb(0xf5, 0xf5, 0xf5),
+            muted: rgb(0xd0, 0xd0, 0xd0),
+            faint: rgb(0xb8, 0xb8, 0xb8),
+            accent: rgb(0xe9, 0xe9, 0xe9),
+            accent_soft: rgb(0xf5, 0xf5, 0xf5),
+            on_accent: rgb(0x14, 0x14, 0x14),
+            hover: rgb(0x33, 0x33, 0x33),
+            selected: rgb(0x48, 0x48, 0x48),
+            danger: rgb(0xe8, 0x96, 0x8c),
         }
     } else {
         // 3.0 light: own clean grey shading, charcoal accent, no blue.
         Pal {
-            bg: rgb(0xf2, 0xf2, 0xf4),
-            panel: rgb(0xff, 0xff, 0xff),
-            sidebar: rgb(0xe9, 0xe9, 0xec),
-            surface: rgb(0xf7, 0xf7, 0xf8),
-            surface2: rgb(0xe2, 0xe2, 0xe8),
-            border: rgb(0xd2, 0xd2, 0xd8),
-            text: rgb(0x1a, 0x1a, 0x1e),
-            muted: rgb(0x56, 0x56, 0x5c),
-            faint: rgb(0x63, 0x63, 0x69),
-            accent: rgb(0x3a, 0x3a, 0x42),
-            accent_soft: rgb(0x3a, 0x3a, 0x42),
+            // 3.0.2 light: much darker words, layers clearly separate
+            // (sidebar darkest, main mid, boxes white), no blue/purple.
+            bg: rgb(0xf0, 0xf0, 0xf0),
+            panel: rgb(0xe3, 0xe3, 0xe3),
+            sidebar: rgb(0xd7, 0xd7, 0xd7),
+            surface: rgb(0xff, 0xff, 0xff),
+            surface2: rgb(0xc9, 0xc9, 0xc9),
+            border: rgb(0x87, 0x87, 0x87),
+            text: rgb(0x0a, 0x0a, 0x0a),
+            muted: rgb(0x2b, 0x2b, 0x2b),
+            faint: rgb(0x3d, 0x3d, 0x3d),
+            accent: rgb(0x1c, 0x1c, 0x1c),
+            accent_soft: rgb(0x1c, 0x1c, 0x1c),
             on_accent: rgb(0xff, 0xff, 0xff),
-            hover: rgb(0xec, 0xec, 0xf0),
-            selected: rgb(0xe2, 0xe2, 0xe8),
-            danger: rgb(0xb9, 0x37, 0x2a),
+            hover: rgb(0xc8, 0xc8, 0xc8),
+            selected: rgb(0xb4, 0xb4, 0xb4),
+            danger: rgb(0xa8, 0x2a, 0x1e),
         }
     }
 }
@@ -1693,70 +1697,51 @@ fn draw_cat_symbol(p: &egui::Painter, r: egui::Rect, cat: Cat, c: egui::Color32,
     let _ = dark;
 }
 
-/// Draw a clean file-type badge: soft tinted rounded square + glyph.
-/// Folders get a drawn folder shape so they read instantly.
+/// Draw a clean file-type icon: NO square tile/border around it
+/// (3.0.2, Tasvir: only the icon, bigger). Folders get a drawn
+/// folder shape; files a page shape filling the rect.
 fn draw_badge(painter: &egui::Painter, rect: egui::Rect, cat: Cat, dark: bool) {
     let color = cat.color();
-    let bg = egui::Color32::from_rgba_unmultiplied(
-        color.r(),
-        color.g(),
-        color.b(),
-        if dark { 26 } else { 34 },
-    );
-    painter.rect_filled(rect, rect.width() * 0.28, bg);
+    let w = rect.width(); let h = rect.height();
     if cat == Cat::Folder {
-        let w = rect.width();
-        let h = rect.height();
         let body = egui::Rect::from_min_size(
-            egui::pos2(rect.left() + w * 0.16, rect.top() + h * 0.34),
-            egui::vec2(w * 0.68, h * 0.44),
+            egui::pos2(rect.left() + w * 0.04, rect.top() + h * 0.30),
+            egui::vec2(w * 0.92, h * 0.58),
         );
         let tab = egui::Rect::from_min_size(
-            egui::pos2(rect.left() + w * 0.16, rect.top() + h * 0.24),
-            egui::vec2(w * 0.34, h * 0.18),
+            egui::pos2(rect.left() + w * 0.04, rect.top() + h * 0.16),
+            egui::vec2(w * 0.44, h * 0.22),
         );
-        painter.rect_filled(tab, 2.5, color);
-        painter.rect_filled(body, 3.5, color);
+        painter.rect_filled(tab, 3.0, color);
+        painter.rect_filled(body, 4.0, color);
         let front = egui::Rect::from_min_size(
-            egui::pos2(body.left(), body.top() + h * 0.12),
-            egui::vec2(body.width(), body.height() - h * 0.12),
+            egui::pos2(body.left(), body.top() + h * 0.14),
+            egui::vec2(body.width(), body.height() - h * 0.14),
         );
-        painter.rect_filled(
-            front,
-            3.5,
-            egui::Color32::from_rgba_unmultiplied(
-                color.r().saturating_add(28),
-                color.g().saturating_add(28),
-                color.b().saturating_add(28),
-                255,
-            ),
-        );
+        painter.rect_filled(front, 4.0, egui::Color32::from_rgba_unmultiplied(
+            color.r().saturating_add(30), color.g().saturating_add(30),
+            color.b().saturating_add(30), 255));
     } else {
-        // Painted document icon (traditional, calm): page + folded
-        // corner + category colour band + small glyph. Replaces the
-        // oversized emoji that made every PDF a red block.
-        let w = rect.width(); let h = rect.height();
-        let page = egui::Rect::from_center_size(
-            rect.center(), egui::vec2(w * 0.58, h * 0.76));
-        let page_fill = if dark { rgb(0x23, 0x23, 0x27) } else { rgb(0xff, 0xff, 0xff) };
+        // Page fills the icon rect — no outer tile, no border box.
+        let page = egui::Rect::from_center_size(rect.center(), egui::vec2(w * 0.74, h * 0.96));
+        let page_fill = if dark { rgb(0x2e, 0x2e, 0x33) } else { rgb(0xff, 0xff, 0xff) };
         painter.rect_filled(page, 3.0, page_fill);
-        painter.rect_stroke(page, 3.0, egui::Stroke::new(1.0_f32,
-            egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 170)));
-        let fold = w * 0.16;
+        painter.rect_stroke(page, 3.0, egui::Stroke::new(1.2_f32,
+            egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 200)));
+        let fold = w * 0.20;
         painter.add(egui::Shape::convex_polygon(vec![
             egui::pos2(page.right() - fold, page.top()),
             egui::pos2(page.right(), page.top() + fold),
             egui::pos2(page.right() - fold, page.top() + fold),
-        ], egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 120),
+        ], egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 140),
             egui::Stroke::NONE));
         let band = egui::Rect::from_min_size(
-            egui::pos2(page.left(), page.bottom() - h * 0.17),
-            egui::vec2(page.width(), h * 0.17));
-        painter.rect_filled(band, egui::Rounding {
-            nw: 0.0, ne: 0.0, sw: 3.0, se: 3.0 }, color);
+            egui::pos2(page.left(), page.bottom() - h * 0.20),
+            egui::vec2(page.width(), h * 0.20));
+        painter.rect_filled(band, egui::Rounding { nw: 0.0, ne: 0.0, sw: 3.0, se: 3.0 }, color);
         draw_cat_symbol(painter, egui::Rect::from_center_size(
-            egui::pos2(page.center().x, page.top() + page.height() * 0.34),
-            egui::vec2(w * 0.34, h * 0.34)), cat, color, dark);
+            egui::pos2(page.center().x, page.top() + page.height() * 0.36),
+            egui::vec2(w * 0.48, h * 0.44)), cat, color, dark);
     }
 }
 
@@ -6492,7 +6477,7 @@ impl App {
         if let Some(tex) = pv_tex {
             let avail = ui.available_width();
             let size = tex.size_vec2();
-            let scale = (avail / size.x).min(260.0 / size.y).min(1.5);
+            let scale = if size.x > 0.0 && size.y > 0.0 { (avail / size.x).min(260.0 / size.y).min(1.0) } else { 1.0 };
             let disp = size * scale;
             ui.vertical_centered(|ui| {
                 ui.add(
@@ -6511,7 +6496,7 @@ impl App {
         ui.add_space(10.0);
         ui.vertical_centered(|ui| {
             ui.label(
-                egui::RichText::new(truncate_to(&e.name, 42))
+                egui::RichText::new(&e.name)
                     .strong()
                     .size(15.0)
                     .color(pal.text),
@@ -6527,45 +6512,57 @@ impl App {
             );
         });
         ui.add_space(12.0);
+        // Properties box: FULL width to the end (3.0.2) — no blank
+        // side space. Long values (location path) wrap, never clip.
+        let box_w = ui.available_width();
         egui::Frame::none()
             .fill(pal.surface)
+            .stroke(egui::Stroke::new(1.0_f32, pal.border))
             .rounding(egui::Rounding::same(10.0))
             .inner_margin(egui::Margin::same(12.0))
             .show(ui, |ui| {
-                egui::Grid::new("preview_meta")
-                    .num_columns(2)
-                    .spacing([14.0, 6.0])
-                    .show(ui, |ui| {
-                        let row = |ui: &mut egui::Ui, k: &str, v: String| {
-                            ui.label(
-                                egui::RichText::new(k).size(12.0).color(pal.faint),
-                            );
-                            ui.label(
+                ui.set_min_width(box_w - 24.0);
+                ui.set_max_width(box_w - 24.0);
+                let row = |ui: &mut egui::Ui, k: &str, v: String| {
+                    ui.horizontal_top(|ui| {
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(72.0, 18.0),
+                            egui::Layout::left_to_right(egui::Align::TOP),
+                            |ui| {
+                                ui.label(egui::RichText::new(k).size(12.0).color(pal.faint));
+                            },
+                        );
+                        ui.add(
+                            egui::Label::new(
                                 egui::RichText::new(v).size(12.5).color(pal.text),
-                            );
-                            ui.end_row();
-                        };
-                        if !e.is_dir {
-                            row(ui, "Size", format!("{} ({} bytes)", e.size_text, e.size));
-                        }
-                        if !e.mod_text.is_empty() {
-                            row(ui, "Modified", e.mod_text.clone());
-                        }
-                        row(ui, "Type", e.kind.clone());
-                        if e.is_symlink {
-                            if let Ok(t) = fs::read_link(&e.path) {
-                                row(ui, "Links to", t.display().to_string());
-                            }
-                        }
-                        row(
-                            ui,
-                            "Location",
-                            e.path
-                                .parent()
-                                .map(|p| truncate_to(&p.display().to_string(), 34))
-                                .unwrap_or_default(),
+                            )
+                            .wrap(),
                         );
                     });
+                    ui.add_space(5.0);
+                };
+                if e.is_dir {
+                    row(ui, "Items", match fs::read_dir(&e.path) {
+                        Ok(rd) => format!("{}", rd.count()),
+                        Err(_) => "—".to_string(),
+                    });
+                } else {
+                    row(ui, "Size", format!("{} ({} bytes)", e.size_text, e.size));
+                }
+                if !e.mod_text.is_empty() {
+                    row(ui, "Modified", e.mod_text.clone());
+                }
+                row(ui, "Type", e.kind.clone());
+                if e.is_symlink {
+                    if let Ok(t) = fs::read_link(&e.path) {
+                        row(ui, "Links to", t.display().to_string());
+                    }
+                }
+                row(
+                    ui,
+                    "Location",
+                    e.path.parent().map(|p| p.display().to_string()).unwrap_or_default(),
+                );
             });
         if let Some(text) = pv_text {
             ui.add_space(10.0);
@@ -6582,22 +6579,27 @@ impl App {
                 .rounding(egui::Rounding::same(10.0))
                 .inner_margin(egui::Margin::same(10.0))
                 .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
                     egui::ScrollArea::vertical()
                         .id_salt("preview_text")
                         .max_height(220.0)
                         .show(ui, |ui| {
-                            ui.label(
-                                egui::RichText::new(truncate_to(&text, 4000))
-                                    .monospace()
-                                    .size(11.5)
-                                    .color(pal.muted),
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(truncate_to(&text, 4000))
+                                        .monospace()
+                                        .size(11.5)
+                                        .color(pal.muted),
+                                )
+                                .wrap(),
                             );
                         });
                 });
         }
         ui.add_space(12.0);
         ui.horizontal(|ui| {
-            if ui.button("Open").clicked() {
+            let bw = (ui.available_width() - 8.0) / 2.0;
+            if ui.add_sized([bw, 32.0], egui::Button::new("Open")).clicked() {
                 if let Some(&ei) = self
                     .display
                     .iter()
@@ -6606,7 +6608,7 @@ impl App {
                     acts.borrow_mut().push(Act::Open(ei));
                 }
             }
-            if ui.button("Properties").clicked() {
+            if ui.add_sized([bw, 32.0], egui::Button::new("Properties")).clicked() {
                 if let Some(&ei) = self
                     .display
                     .iter()
@@ -8984,7 +8986,17 @@ mod tests {
             }
             assert!(contrast(p.on_accent, p.accent) >= 4.5);
         }
-        assert!(palette(true).bg.r() <= 0x0b, "dark must be darker");
+        assert!(palette(true).bg.r() <= 0x18, "dark layered grey, not flat black");
+        // Layer separation both themes (3.0.2 colour plan).
+        for dark in [true, false] {
+            let p = palette(dark);
+            let layers = [p.sidebar.r(), p.bg.r(), p.panel.r(), p.surface.r()];
+            for w in layers.windows(2) {
+                assert!((w[0] as i32 - w[1] as i32).abs() >= 4, "layers too close dark={dark} {layers:?}");
+            }
+            assert!(contrast(p.faint, p.surface) >= 4.5, "faint contrast dark={dark}");
+            assert!(contrast(p.faint, p.sidebar) >= 4.5, "faint/sidebar dark={dark}");
+        }
     }
 
     #[test]

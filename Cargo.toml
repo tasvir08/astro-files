@@ -1,6 +1,6 @@
 [package]
 name = "astro-files"
-version = "3.0.1"
+version = "3.0.2"
 edition = "2021"
 description = "Astro Files - an extremely fast, clean alternative file manager for Linux Mint"
 license = "MIT"
