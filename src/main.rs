@@ -716,7 +716,7 @@ fn category_of(path: &Path, is_dir: bool, is_symlink: bool) -> Cat {
 }
 
 fn is_image_ext(ext: &str) -> bool {
-    matches!(ext, "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "svg" | "svgz" | "mp4" | "mkv" | "webm" | "mov" | "avi" | "mp3" | "flac" | "ogg" | "m4a")
+    matches!(ext, "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "svg" | "svgz" | "ico" | "tif" | "tiff" | "mp4" | "mkv" | "webm" | "mov" | "avi" | "m4v" | "wmv" | "mpg" | "mpeg" | "3gp" | "flv" | "ts" | "m2ts" | "ogv" | "mp3" | "flac" | "ogg" | "m4a")
 }
 
 fn is_text_ext(ext: &str) -> bool {
@@ -1827,6 +1827,7 @@ enum ThumbState {
 
 struct PreviewState {
     path: PathBuf,
+    key: (u64, Option<SystemTime>),
     text: Option<String>,
     tex: Option<egui::TextureHandle>,
     requested: bool,
@@ -3496,13 +3497,14 @@ impl App {
         if self
             .preview
             .as_ref()
-            .map(|p| p.path == e.path)
+            .map(|p| p.path == e.path && p.key == (e.size, e.modified))
             .unwrap_or(false)
         {
             return;
         }
         let mut pv = PreviewState {
             path: e.path.clone(),
+            key: (e.size, e.modified),
             text: None,
             tex: None,
             requested: true,
@@ -3544,14 +3546,21 @@ impl App {
                     .and_then(|png| decode_thumbnail(&png, 640));
                 let _ = tx.send(Msg::PreviewImg { path, img });
             });
-                } else if !e.is_dir && is_text_ext(&ext) && e.size <= 4 * 1024 * 1024 {
+                } else if !e.is_dir && is_text_ext(&ext) {
             let tx = self.tx.clone();
             let path = e.path.clone();
             std::thread::spawn(move || {
                 let text = fs::File::open(&path).ok().and_then(|mut f| {
-                    let mut buf = vec![0u8; 16 * 1024];
-                    let n = f.read(&mut buf).ok()?;
-                    buf.truncate(n);
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    while buf.len() < 16 * 1024 {
+                        match f.read(&mut chunk) {
+                            Ok(0) => break,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                            Err(_) => return None,
+                        }
+                    }
+                    buf.truncate(16 * 1024);
                     if buf.contains(&0) {
                         return None; // binary
                     }
@@ -7768,7 +7777,8 @@ impl App {
                     .default_pos(ctx.screen_rect().center() - egui::vec2(210.0, 150.0))
                     .open(&mut open)
                     .show(ctx, |ui| {
-                        ui.set_min_width(420.0);
+                        ui.set_min_width(500.0);
+                        ui.set_max_width(560.0);
                         ui.horizontal(|ui| {
                             let (rect, _) = ui.allocate_exact_size(
                                 egui::vec2(52.0, 52.0),
@@ -7777,7 +7787,7 @@ impl App {
                             draw_badge(ui.painter(), rect, entry.cat, self.settings.dark);
                             ui.vertical(|ui| {
                                 ui.label(
-                                    egui::RichText::new(truncate_to(&entry.name, 44))
+                                    egui::RichText::new(&entry.name)
                                         .strong()
                                         .size(16.0),
                                 );
@@ -7789,20 +7799,19 @@ impl App {
                             });
                         });
                         ui.add_space(10.0);
-                        egui::Grid::new("props")
-                            .num_columns(2)
-                            .spacing([16.0, 6.0])
-                            .show(ui, |ui| {
-                                for (k, v) in &lines {
-                                    ui.label(
-                                        egui::RichText::new(k)
-                                            .size(12.5)
-                                            .color(pal.faint),
-                                    );
-                                    ui.label(egui::RichText::new(v).size(12.5));
-                                    ui.end_row();
-                                }
+                        for (k, v) in &lines {
+                            ui.horizontal_top(|ui| {
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(96.0, 18.0),
+                                    egui::Layout::left_to_right(egui::Align::TOP),
+                                    |ui| {
+                                        ui.label(egui::RichText::new(k).size(12.5).color(pal.faint));
+                                    },
+                                );
+                                ui.add(egui::Label::new(egui::RichText::new(v).size(12.5)).wrap());
                             });
+                            ui.add_space(5.0);
+                        }
                         ui.add_space(10.0);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.add_sized([96.0, 34.0], egui::Button::new("Close")).clicked() {
@@ -7929,7 +7938,8 @@ impl App {
                     .default_pos(ctx.screen_rect().center() - egui::vec2(210.0, 150.0))
                     .open(&mut open)
                     .show(ctx, |ui| {
-                        ui.set_min_width(420.0);
+                        ui.set_min_width(500.0);
+                        ui.set_max_width(560.0);
                         match &text {
                             None => { ui.horizontal(|ui| { ui.spinner(); ui.label("Running scan / copy / search benchmarks…"); }); }
                             Some(t) => { ui.label(egui::RichText::new(t).size(13.5)); }
@@ -8116,7 +8126,8 @@ impl App {
                     .default_pos(ctx.screen_rect().center() - egui::vec2(210.0, 150.0))
                     .open(&mut open)
                     .show(ctx, |ui| {
-                        ui.set_min_width(420.0);
+                        ui.set_min_width(500.0);
+                        ui.set_max_width(560.0);
                         ui.label(format!("Split {} into .part001, .part002, … plus a manifest with SHA256 for safe joining.", file_name_of(&path)));
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {
