@@ -42,6 +42,101 @@ impl ProgressSnap {
     }
 }
 
+/// Stable speed/ETA estimator (3.0.5). The old per-100ms instant rate
+/// with a fast EMA made ETA jump 10s -> 100h on every stall/burst
+/// (16 MiB copy_file_range chunks, many-small-files overhead).
+///
+/// Work is measured in bytes plus a per-file overhead equivalent, so
+/// 10,000 tiny files do not look "done" by bytes while file creation
+/// is the real cost. Speed is a 3-second rolling window blended with
+/// the whole-operation average: a momentary stall lowers it gently,
+/// never to ~0, so ETA stays in a sane band. No estimate is shown
+/// for the first second ("Calculating…").
+pub struct RateEstimator {
+    samples: std::collections::VecDeque<(f64, f64)>, // (t_secs, work)
+    start_t: Option<f64>,
+    last_t: f64,
+}
+
+const FILE_OVERHEAD_BYTES: f64 = 128.0 * 1024.0;
+const RATE_WINDOW_SECS: f64 = 3.0;
+
+impl RateEstimator {
+    pub fn new() -> Self {
+        RateEstimator { samples: std::collections::VecDeque::new(), start_t: None, last_t: 0.0 }
+    }
+
+    fn work(done_bytes: u64, done_files: u64) -> f64 {
+        done_bytes as f64 + done_files as f64 * FILE_OVERHEAD_BYTES
+    }
+
+    /// Feed one sample. `t` is seconds since the operation started
+    /// (monotonic). Returns (speed_bytes_per_sec, eta_secs); speed 0
+    /// and eta None while still calculating / paused / unknown total.
+    pub fn update(
+        &mut self,
+        t: f64,
+        done_bytes: u64,
+        done_files: u64,
+        total_bytes: u64,
+        total_files: u64,
+        paused: bool,
+    ) -> (f64, Option<f64>) {
+        let start = *self.start_t.get_or_insert(t);
+        if paused {
+            // Freeze the clock: shift samples so paused time never
+            // counts as a stall.
+            let dt = (t - self.last_t).max(0.0);
+            if dt > 0.0 {
+                for s in &mut self.samples { s.0 += dt; }
+                self.start_t = Some(start + dt);
+            }
+            self.last_t = t;
+            return (0.0, None);
+        }
+        self.last_t = t;
+        let work = Self::work(done_bytes, done_files);
+        let total_work = Self::work(total_bytes, total_files);
+        if total_work > 0.0 && work >= total_work {
+            return (0.0, Some(0.0));
+        }
+        self.samples.push_back((t, work));
+        // Keep the window plus one sample just before it.
+        while self.samples.len() > 2 && self.samples[1].0 <= t - RATE_WINDOW_SECS {
+            self.samples.pop_front();
+        }
+        let elapsed = t - start;
+        if elapsed < 1.0 || work <= 0.0 || total_work <= 0.0 {
+            return (0.0, None);
+        }
+        let (t0, w0) = *self.samples.front().unwrap();
+        let span = t - t0;
+        let window_rate = if span >= 0.5 {
+            (work - w0).max(0.0) / span
+        } else {
+            work / elapsed
+        };
+        let overall_rate = work / elapsed;
+        // Blend: window reacts, overall anchors. A full stall for the
+        // whole window still leaves 35% of the average rate.
+        let rate = 0.65 * window_rate + 0.35 * overall_rate;
+        if rate <= 1.0 {
+            return (0.0, None);
+        }
+        let remaining = (total_work - work).max(0.0);
+        // Clamp to a sane display band; a real >48h copy is "48h+",
+        // never a jittery 100h from one bad sample.
+        let eta = (remaining / rate).min(48.0 * 3600.0);
+        // Convert work-rate back to bytes/sec for display.
+        let byte_frac = if total_work > 0.0 { total_bytes as f64 / total_work } else { 1.0 };
+        (rate * byte_frac, Some(eta))
+    }
+}
+
+impl Default for RateEstimator {
+    fn default() -> Self { Self::new() }
+}
+
 #[derive(Clone, Debug)]
 enum TaskKind { File { size: u64, mode: u32, mtime: i64, mtime_nsec: i64 }, Symlink { target: PathBuf }, Dir { mode: u32, mtime: i64 }, Other }
 #[derive(Clone, Debug)]
@@ -67,6 +162,50 @@ pub(crate) fn occupied(p: &Path) -> bool { fs::symlink_metadata(p).is_ok() }
 
 pub(crate) fn fsync_dir(p: &Path) {
     if let Ok(f) = fs::File::open(p) { let _ = f.sync_all(); }
+}
+
+/// Flush a whole filesystem once (syncfs). Cross-device move uses
+/// this instead of fsync-per-file + fsync-per-directory, which on a
+/// USB pendrive measured ~3.5x slower (500 small files: 17.8s vs
+/// ~5s sequential) for the same durability-before-source-delete.
+pub(crate) fn syncfs_dir(p: &Path) -> Result<(), String> {
+    use std::os::unix::io::AsRawFd;
+    let f = fs::File::open(p).map_err(|e| e.to_string())?;
+    if unsafe { libc::syncfs(f.as_raw_fd()) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error().to_string())
+    }
+}
+
+/// True when `dst` lives on a removable/slow filesystem (exFAT/VFAT
+/// pendrive, /media mount): parallel writers thrash flash allocation
+/// and exFAT metadata, so copy sequentially there.
+fn slow_dest_mount(mounts_text: &str, dst: &Path) -> bool {
+    let mut best: Option<(usize, &str, &str)> = None; // (mp len, mp, fstype)
+    for line in mounts_text.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 3 { continue; }
+        let mp = cols[1].replace("\\040", " ");
+        if dst.starts_with(&mp) && best.map(|(l, _, _)| mp.len() > l).unwrap_or(true) {
+            // Leak-free: re-borrow from line via cols indexes.
+            best = Some((mp.len(), cols[1], cols[2]));
+        }
+    }
+    match best {
+        Some((_, mp, fstype)) => {
+            matches!(fstype, "exfat" | "vfat" | "msdos" | "ntfs" | "ntfs3")
+                || mp.starts_with("/media/")
+                || mp.starts_with("/run/media/")
+        }
+        None => false,
+    }
+}
+
+fn dest_is_slow(dst: &Path) -> bool {
+    fs::read_to_string("/proc/mounts")
+        .map(|t| slow_dest_mount(&t, dst))
+        .unwrap_or(false)
 }
 
 /// rename(2) silently replaces an existing destination. renameat2 with
@@ -343,7 +482,7 @@ fn copy_one_file(src: &Path, dst: &Path, root_dst: &Path, size: u64, mode: u32, 
                 let already = size as i64 - remaining;
                 input.seek(SeekFrom::Start(already as u64)).map_err(|e| e.to_string())?;
                 output.seek(SeekFrom::Start(already as u64)).map_err(|e| e.to_string())?;
-                let mut buf = vec![0u8; 1024 * 1024];
+                let mut buf = vec![0u8; 4 * 1024 * 1024];
                 // Bounded by the scanned size for the same reason as the
                 // small-file path: a grown source must not fill the disk
                 // before the changed-during-copy check discards it.
@@ -371,14 +510,15 @@ fn copy_one_file(src: &Path, dst: &Path, root_dst: &Path, size: u64, mode: u32, 
         // copy rather than silently landing with the wrong mode.
         output.set_permissions(fs::Permissions::from_mode(mode & 0o777))
             .map_err(|e| format!("could not set permissions on {}: {e}", dst.display()))?;
-        if durable { output.sync_all().map_err(|e| e.to_string())?; }
+        // No per-file fsync even for cross-device move: one syncfs
+        // before source deletion gives the same durability (3.0.5).
+        let _ = durable;
         drop(output);
         // Size verify (default).
         let got = fs::metadata(&partial).map(|m| m.len()).unwrap_or(u64::MAX);
         if got != size { return Err(format!("size verify failed for {} ({got} != {size})", src.display())); }
         rename_noreplace(&partial, dst)?;
         set_mtime(dst, mtime);
-        if durable { if let Some(p) = dst.parent() { fsync_dir(p); } }
         Ok(())
     })();
     // Only ever remove the partial we created with create_new above.
@@ -420,7 +560,8 @@ pub fn execute_plan(plan: Plan, ctl: &OpControl, on_progress: &(dyn Fn(ProgressS
     // Weighted parallelism: many small files -> more workers; mostly large -> fewer.
     let large = work.iter().filter(|t| matches!(&t.kind, TaskKind::File{size,..} if *size >= 8*1024*1024)).count();
     let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
-    let workers = if work.len() <= 1 { 1 }
+    let slow_dest = work.first().map(|t| dest_is_slow(&t.dst)).unwrap_or(false);
+    let workers = if slow_dest || work.len() <= 1 { 1 }
         else if large * 2 >= work.len() { cores.min(4).max(1) }
         else { (cores * 4).min(16).max(1) };
     let done_bytes = Arc::new(AtomicU64::new(0));
@@ -436,31 +577,32 @@ pub fn execute_plan(plan: Plan, ctl: &OpControl, on_progress: &(dyn Fn(ProgressS
     let stop = Arc::new(AtomicBool::new(false));
     let err_mu = Mutex::new(Vec::<(usize, String)>::new());
     std::thread::scope(|scope| {
-        // Coordinator: 100 ms snapshots with EMA speed + ETA.
+        // Coordinator: 250 ms snapshots (4x/s, no jitter) with the
+        // rolling-window RateEstimator for stable speed + ETA.
         let coord = {
             let done_bytes = done_bytes.clone(); let done_files = done_files.clone();
             let current = current.clone(); let stop = stop.clone();
+            let paused = ctl.paused.clone();
             scope.spawn(move || {
-                let mut last = 0u64; let mut last_t = Instant::now(); let mut ema = 0f64;
-                let mut last_emit = Instant::now();
+                let mut est = RateEstimator::new();
+                let t0 = Instant::now();
+                let mut last_emit = Instant::now() - Duration::from_millis(250);
                 loop {
                     // Short sleeps so a tiny copy is not held up by the
-                    // 100 ms reporting interval; emit at ~100 ms cadence
-                    // plus one final snapshot when stopped.
+                    // reporting interval; emit at 250 ms cadence plus
+                    // one final snapshot when stopped.
                     std::thread::sleep(Duration::from_millis(4));
                     let stopped = stop.load(Ordering::Relaxed);
-                    if !stopped && last_emit.elapsed() < Duration::from_millis(100) { continue; }
+                    if !stopped && last_emit.elapsed() < Duration::from_millis(250) { continue; }
                     last_emit = Instant::now();
                     let d = done_bytes.load(Ordering::Relaxed);
-                    let dt = last_t.elapsed().as_secs_f64(); last_t = Instant::now();
-                    if dt > 0.0 {
-                        let inst = (d.saturating_sub(last)) as f64 / dt;
-                        ema = if ema == 0.0 { inst } else { ema * 0.65 + inst * 0.35 };
-                    }
-                    last = d;
-                    let eta = if ema > 1.0 && total_bytes > d { Some((total_bytes - d) as f64 / ema) }
-                        else if d >= total_bytes { Some(0.0) } else { None };
-                    on_progress(ProgressSnap { done_bytes: d, total_bytes, done_files: done_files.load(Ordering::Relaxed), total_files, speed_bps: ema, eta_secs: eta, current: current.lock().map(|g| g.clone()).unwrap_or_default() });
+                    let df = done_files.load(Ordering::Relaxed);
+                    let (speed, eta) = est.update(
+                        t0.elapsed().as_secs_f64(), d, df,
+                        total_bytes, total_files,
+                        paused.load(Ordering::Relaxed),
+                    );
+                    on_progress(ProgressSnap { done_bytes: d, total_bytes, done_files: df, total_files, speed_bps: speed, eta_secs: eta, current: current.lock().map(|g| g.clone()).unwrap_or_default() });
                     if stopped { break; }
                 }
             })
@@ -492,7 +634,7 @@ pub fn execute_plan(plan: Plan, ctl: &OpControl, on_progress: &(dyn Fn(ProgressS
                                 } else {
                                     std::os::unix::fs::symlink(target, &t.dst).map_err(|e| e.to_string())
                                 }
-                            }).map(|()| { if durable { if let Some(p) = t.dst.parent() { fsync_dir(p); } } })
+                            })
                         }
                         _ => Ok(()),
                     };
@@ -642,6 +784,14 @@ pub fn move_pairs_report(pairs: &[(PathBuf, PathBuf)], ctl: &OpControl, on_progr
                         errors.push(e);
                         continue;
                     }
+                    // One filesystem flush for the whole copy, then
+                    // the source may be deleted. If the flush fails,
+                    // keep the source.
+                    let sync_target = if d.is_dir() { d.as_path() } else { d.parent().unwrap_or(d.as_path()) };
+                    if let Err(e) = syncfs_dir(sync_target) {
+                        errors.push(format!("{}: copied but flush failed ({e}); source kept", s.display()));
+                        continue;
+                    }
                     fsync_tree_dirs(d);
                     if let Some(p) = d.parent() { fsync_dir(p); }
                     let r = if s.is_dir() && !s.is_symlink() { fs::remove_dir_all(s) } else { fs::remove_file(s) };
@@ -699,6 +849,66 @@ mod tests {
     fn tmp(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("astro-engine-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d); fs::create_dir_all(&d).unwrap(); d
+    }
+    #[test]
+    fn rate_estimator_eta_stable_through_stall_and_burst() {
+        // 1 GB at a steady 100 MB/s, then a 2s stall, then a burst.
+        // Old estimator: ETA jumped to 100h in the stall.
+        let total = 1_000_000_000u64;
+        let mut est = RateEstimator::new();
+        let mut etas = Vec::new();
+        for i in 0..=40 {
+            let t = i as f64 * 0.25;
+            let done = if t <= 5.0 {
+                (t * 100_000_000.0) as u64
+            } else if t <= 7.0 {
+                500_000_000 // stall: no progress
+            } else {
+                (500_000_000.0 + (t - 7.0) * 300_000_000.0) as u64
+            }.min(total);
+            let (speed, eta) = est.update(t, done, 1, total, 1, false);
+            if t < 1.0 {
+                assert_eq!(eta, None, "no estimate in first second");
+                assert_eq!(speed, 0.0);
+            }
+            if let Some(e) = eta.filter(|e| *e > 0.0) { etas.push((t, e, speed)); }
+        }
+        assert!(!etas.is_empty());
+        for (t, e, speed) in &etas {
+            assert!(*e < 60.0, "t={t} eta={e} exploded");
+            assert!(*speed > 0.0 && *speed < 400_000_000.0, "t={t} speed={speed}");
+        }
+        // During the stall ETA grows gently, never by orders of magnitude.
+        let stall: Vec<f64> = etas.iter().filter(|(t, _, _)| *t > 5.0 && *t <= 7.0).map(|(_, e, _)| *e).collect();
+        assert!(stall.windows(2).all(|w| w[1] < w[0] * 2.0 + 2.0), "{stall:?}");
+    }
+    #[test]
+    fn rate_estimator_small_files_and_pause() {
+        // 10,000 tiny files (1 KB each): bytes say 10 MB, file
+        // overhead is the real work. ETA must reflect files, and a
+        // pause must not count as a stall.
+        let (total_bytes, total_files) = (10_000_000u64, 10_000u64);
+        let mut est = RateEstimator::new();
+        let mut last = (0.0, None);
+        for i in 0..=20 {
+            let t = i as f64 * 0.25;
+            let files = (t * 1000.0) as u64; // 1000 files/s
+            last = est.update(t, files * 1000, files, total_bytes, total_files, false);
+        }
+        let eta = last.1.expect("eta after 5s");
+        assert!((3.0..8.0).contains(&eta), "small-files eta {eta}, want ~5s");
+        // Paused 10s: no estimate, and resuming does not crater speed.
+        assert_eq!(est.update(15.0, 5_000_000, 5_000, total_bytes, total_files, true), (0.0, None));
+        let (speed, eta2) = est.update(15.25, 5_250_000, 5_250, total_bytes, total_files, false);
+        assert!(speed > 0.0);
+        assert!(eta2.unwrap() < 10.0, "{eta2:?}");
+    }
+    #[test]
+    fn slow_dest_detects_exfat_pendrive_only() {
+        let mounts = "/dev/nvme0n1p2 / ext4 rw 0 0\n/dev/sda1 /run/media/austro/7BB4-9139 exfat rw 0 0\n";
+        assert!(slow_dest_mount(mounts, Path::new("/run/media/austro/7BB4-9139/folder/file.bin")));
+        assert!(!slow_dest_mount(mounts, Path::new("/home/austro/file.bin")));
+        assert!(!slow_dest_mount(mounts, Path::new("/run/media-other/file.bin")));
     }
     #[test]
     fn copy_small_and_large_and_symlink() {

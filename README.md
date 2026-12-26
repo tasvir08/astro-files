@@ -1,4 +1,4 @@
-# Astro Files 3.0.4
+# Astro Files 3.0.5
 
 An extremely fast, clean alternative file manager for Linux Mint.
 Native Rust desktop app (egui) — not a web page, no Electron, one small binary.
@@ -14,8 +14,8 @@ Small icon toolbar with tooltips — no big labeled buttons, no clutter text.
 
 ## Install on Mint (easiest)
 
-1. Download `astro-files_3.0.4_amd64.deb`
-2. Double-click it and click **Install** (or: `sudo apt install ./astro-files_3.0.4_amd64.deb`)
+1. Download `astro-files_3.0.5_amd64.deb`
+2. Double-click it and click **Install** (or: `sudo apt install ./astro-files_3.0.5_amd64.deb`)
 3. Open **Astro Files** from your application menu.
 
 Alternative (no sudo): unzip `astro-files.zip`, then run `./install.sh`.
@@ -28,6 +28,21 @@ If needed: `sudo apt install libxkbcommon-x11-0 libxcb-xkb1 libgl1 libx11-6`
 The binary was built on Ubuntu 24.04, so it runs on current/newest Mint
 releases (glibc 2.39+). On much older Mint versions, build from source:
 install Rust from https://rustup.rs, then `cargo build --release`.
+
+## What's new in 3.0.5
+
+- Pendrives/SD cards that Mint has not mounted yet now show in the
+  sidebar Devices section (e.g. "58.6 GB exfat"); click mounts and
+  opens them, ⏏ ejects mounted ones. Sidebar refreshes automatically
+  when a device is inserted or removed.
+- Copying/moving to a USB pendrive is faster: sequential writes on
+  exFAT/VFAT instead of parallel thrash, and one filesystem flush
+  instead of fsync-per-file on cross-device move (measured ~3.5x on
+  500 small files to Tasvir's pendrive).
+- Copy/move/compress/extract speed and time-left are now stable:
+  3-second rolling average blended with the overall rate, per-file
+  overhead for many small files, "Calculating…" for the first second
+  instead of wild jumps (10s → 100h).
 
 ## What's new in 3.0.4
 

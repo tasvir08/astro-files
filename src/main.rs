@@ -572,6 +572,9 @@ enum Msg {
     Pane2Scan { cwd: PathBuf, entries: Vec<Entry> },
     Duplicates { groups: Vec<tools::DupGroup> },
     Checksum { path: PathBuf, result: Result<(String, String), String> },
+    DevicesReady { devices: Vec<extras::Device>, mounts: Vec<(String, PathBuf)> },
+    DeviceMounted { device: PathBuf, result: Result<PathBuf, String> },
+    DeviceUnmounted { device: PathBuf, label: String, result: Result<(), String> },
 }
 
 /// Cheap order-independent fingerprint of a folder's contents (names +
@@ -2338,6 +2341,8 @@ struct App {
     tags: HashMap<PathBuf, u8>,
     bookmarks: Vec<(String, PathBuf)>,
     mounts_list: Vec<(String, PathBuf)>,
+    devices_list: Vec<extras::Device>,
+    device_busy: Option<PathBuf>,
     mounts_refreshed: Instant,
     dual: bool,
     pane2: PaneState,
@@ -2459,6 +2464,10 @@ impl App {
             tags: extras::load_tags(),
             bookmarks: extras::gtk_bookmarks(),
             mounts_list: extras::mounts(),
+            // lsblk is a few ms; load once so an unmounted pendrive
+            // is in the sidebar from the first frame.
+            devices_list: extras::devices(),
+            device_busy: None,
             mounts_refreshed: Instant::now(),
             dual: false,
             pane2: PaneState::new(home.clone()),
@@ -3082,6 +3091,48 @@ impl App {
                 Msg::BenchmarkDone { text } => {
                     self.dialog = Dialog::Benchmark { text: Some(text) };
                 }
+                Msg::DevicesReady { devices, mounts } => {
+                    self.devices_list = devices;
+                    self.mounts_list = mounts;
+                }
+                Msg::DeviceMounted { device, result } => {
+                    if self.device_busy.as_deref() == Some(device.as_path()) {
+                        self.device_busy = None;
+                    }
+                    self.mounts_refreshed = Instant::now()
+                        .checked_sub(Duration::from_secs(60))
+                        .unwrap_or_else(Instant::now);
+                    match result {
+                        Ok(mp) if mp.is_dir() => self.navigate(mp, true),
+                        Ok(mp) => self.toast(
+                            format!("Mounted, but {} is not readable", mp.display()),
+                            ToastKind::Error,
+                        ),
+                        Err(e) => self.toast(e, ToastKind::Error),
+                    }
+                }
+                Msg::DeviceUnmounted { device, label, result } => {
+                    if self.device_busy.as_deref() == Some(device.as_path()) {
+                        self.device_busy = None;
+                    }
+                    self.mounts_refreshed = Instant::now()
+                        .checked_sub(Duration::from_secs(60))
+                        .unwrap_or_else(Instant::now);
+                    match result {
+                        Ok(()) => {
+                            self.toast(format!("{label} ejected — safe to remove"), ToastKind::Ok);
+                            // If we were browsing inside it, go Home.
+                            let inside = self.devices_list.iter().any(|d| {
+                                d.device == device
+                                    && d.mountpoint.as_ref().is_some_and(|mp| self.cwd.starts_with(mp))
+                            });
+                            if inside {
+                                self.navigate(home_dir(), true);
+                            }
+                        }
+                        Err(e) => self.toast(e, ToastKind::Error),
+                    }
+                }
                 Msg::Pane2Scan { cwd, entries } => {
                     if cwd == self.pane2.cwd {
                         self.pane2.entries = entries;
@@ -3122,9 +3173,19 @@ impl App {
             }
         }
         self.was_focused = focused;
-        if self.mounts_refreshed.elapsed() > Duration::from_secs(15) {
+        // Devices/mounts refresh off the UI thread every 3s so a
+        // pendrive appears/disappears without reopening the app.
+        if self.mounts_refreshed.elapsed() > Duration::from_secs(3) {
             self.mounts_refreshed = Instant::now();
-            { let mut m = extras::mounts(); for g in verify::gvfs_mounts() { if !m.iter().any(|(_,p)| p==&g.1) { m.push(g); } } self.mounts_list = m; }
+            let tx = self.tx.clone();
+            std::thread::spawn(move || {
+                let devices = extras::devices();
+                let mut m = extras::mounts();
+                for g in verify::gvfs_mounts() {
+                    if !m.iter().any(|(_, p)| p == &g.1) { m.push(g); }
+                }
+                let _ = tx.send(Msg::DevicesReady { devices, mounts: m });
+            });
             self.bookmarks = extras::gtk_bookmarks();
         }
         if self.watch_pending
@@ -3579,7 +3640,7 @@ impl App {
             let verb = if cut { "Moving" } else { "Copying" };
             let progress = move |snap: engine::ProgressSnap| {
                 let speed = if snap.speed_bps > 0.0 { format!(" · {}/s", human_size(snap.speed_bps as u64)) } else { String::new() };
-                let eta = snap.eta_secs.filter(|e| *e > 0.5).map(|e| format!(" · {}s left", e.ceil() as u64)).unwrap_or_default();
+                let eta = format!(" · {}", fmt_eta(snap.eta_secs));
                 let frac = snap.frac();
                 let _ = tx2.send(Msg::OpProgress {
                     label: format!("{verb} {}/{} files · {} / {}{speed}{eta}", snap.done_files, snap.total_files, human_size(snap.done_bytes), human_size(snap.total_bytes)),
@@ -4246,6 +4307,8 @@ enum Act {
     ToggleFavorite(PathBuf),
     OpenVsCode(PathBuf),
     UndoHistory,
+    MountDevice(PathBuf),
+    UnmountDevice(PathBuf),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4288,7 +4351,7 @@ fn fmt_eta(secs: Option<f64>) -> String {
             else if e < 3600 { format!("{}m {:02}s left", e / 60, e % 60) }
             else { format!("{}h {:02}m left", e / 3600, (e % 3600) / 60) }
         }
-        _ => "estimating…".to_string(),
+        _ => "Calculating…".to_string(),
     }
 }
 
@@ -4354,21 +4417,13 @@ fn archive_progress_cb(
     label: String,
 ) -> impl FnMut(&archive::ArchiveProgress) {
     let start = Instant::now();
-    let mut last_send = Instant::now() - Duration::from_millis(200);
-    let mut last_bytes = 0u64;
-    let mut last_at = Instant::now();
-    let mut speed = 0.0f64;
+    let mut last_send = Instant::now() - Duration::from_millis(250);
+    // Same stable estimator as copy/move (3.0.5).
+    let mut est = engine::RateEstimator::new();
     move |p: &archive::ArchiveProgress| {
         let now = Instant::now();
-        let dt = now.duration_since(last_at).as_secs_f64();
-        if dt >= 0.25 {
-            let inst = p.done_bytes.saturating_sub(last_bytes) as f64 / dt;
-            speed = if speed == 0.0 { inst } else { speed * 0.6 + inst * 0.4 };
-            last_bytes = p.done_bytes;
-            last_at = now;
-        }
         let done = p.total_bytes > 0 && p.done_bytes >= p.total_bytes;
-        if !done && now.duration_since(last_send) < Duration::from_millis(80) {
+        if !done && now.duration_since(last_send) < Duration::from_millis(250) {
             return;
         }
         last_send = now;
@@ -4379,14 +4434,10 @@ fn archive_progress_cb(
         } else {
             0.0
         };
-        let eta = if p.total_bytes > p.done_bytes && speed > 0.0 {
-            Some((p.total_bytes - p.done_bytes) as f64 / speed)
-        } else if done {
-            Some(0.0)
-        } else {
-            None
-        };
-        let _ = start;
+        let (speed, eta) = est.update(
+            start.elapsed().as_secs_f64(),
+            p.done_bytes, p.done_files, p.total_bytes, p.total_files, false,
+        );
         let _ = tx.send(Msg::OpProgress {
             label: label.clone(),
             frac,
@@ -4768,6 +4819,40 @@ impl App {
             }
             Act::ConnectServer => {
                 self.dialog = Dialog::ConnectServer { text: "smb://".to_string() };
+            }
+            Act::MountDevice(device) => {
+                if self.device_busy.is_some() {
+                    self.toast("Wait for the device to finish", ToastKind::Info);
+                } else if let Some(mp) = self.devices_list.iter()
+                    .find(|d| d.device == device)
+                    .and_then(|d| d.mountpoint.clone())
+                {
+                    self.navigate(mp, true);
+                } else {
+                    self.device_busy = Some(device.clone());
+                    self.toast("Mounting device…", ToastKind::Info);
+                    let tx = self.tx.clone();
+                    std::thread::spawn(move || {
+                        let result = extras::mount_device(&device);
+                        let _ = tx.send(Msg::DeviceMounted { device, result });
+                    });
+                }
+            }
+            Act::UnmountDevice(device) => {
+                if self.device_busy.is_some() {
+                    self.toast("Wait for the device to finish", ToastKind::Info);
+                } else {
+                    let label = self.devices_list.iter()
+                        .find(|d| d.device == device)
+                        .map(|d| d.label.clone())
+                        .unwrap_or_else(|| "Device".to_string());
+                    self.device_busy = Some(device.clone());
+                    let tx = self.tx.clone();
+                    std::thread::spawn(move || {
+                        let result = extras::unmount_device(&device);
+                        let _ = tx.send(Msg::DeviceUnmounted { device, label, result });
+                    });
+                }
             }
             Act::Palette => { self.palette = Some((String::new(), 0)); }
             Act::Benchmark => {
@@ -6375,6 +6460,21 @@ impl eframe::App for App {
                         egui::FontId::proportional(14.5), pal.muted);
                     if resp.clicked() { acts.borrow_mut().push(act); }
                 }
+                {
+                    let devices = self.devices_list.clone();
+                    let extra = extras::extra_mounts(&devices, self.mounts_list.clone());
+                    if !devices.is_empty() || !extra.is_empty() {
+                        ui.add_space(10.0);
+                        ui.label(egui::RichText::new("DEVICES").size(10.5).color(pal.faint).strong());
+                        ui.add_space(4.0);
+                        for dev in devices {
+                            self.device_row(ui, &pal, &dev, &acts);
+                        }
+                        for (label, path) in extra {
+                            self.sidebar_row(ui, &pal, "💾", &label, path, &acts);
+                        }
+                    }
+                }
                 let bookmarks: Vec<(String, PathBuf)> = self.bookmarks.iter()
                     .filter(|(_, p)| !shown.contains(p)).take(4).cloned().collect();
                 if !bookmarks.is_empty() {
@@ -6407,15 +6507,6 @@ impl eframe::App for App {
                     for path in recents {
                         let label = file_name_of(&path);
                         self.sidebar_row(ui, &pal, "\u{25f7}", &label, path, &acts);
-                    }
-                }
-                if !self.mounts_list.is_empty() {
-                    ui.add_space(10.0);
-                    ui.label(egui::RichText::new("DEVICES").size(10.5).color(pal.faint).strong());
-                    ui.add_space(4.0);
-                    let mounts = self.mounts_list.clone();
-                    for (label, path) in mounts {
-                        self.sidebar_row(ui, &pal, "💾", &label, path, &acts);
                     }
                 }
                 ui.add_space(10.0);
@@ -6897,6 +6988,96 @@ impl App {
         });
         if resp.clicked() {
             acts.borrow_mut().push(Act::Navigate(path));
+        }
+    }
+
+    /// One removable device. Mounted: click opens, ⏏ ejects.
+    /// Unmounted (pendrive Mint has not mounted): click mounts via
+    /// udisks then opens — the 3.0.5 fix, it used to be invisible.
+    fn device_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        pal: &Pal,
+        dev: &extras::Device,
+        acts: &std::cell::RefCell<Vec<Act>>,
+    ) {
+        let mounted = dev.mountpoint.is_some();
+        let busy = self.device_busy.as_deref() == Some(dev.device.as_path());
+        let is_current = dev.mountpoint.as_ref().is_some_and(|mp| self.cwd.starts_with(mp));
+        let (rect, resp) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width(), 36.0),
+            egui::Sense::click(),
+        );
+        let tip = match &dev.mountpoint {
+            Some(mp) => mp.display().to_string(),
+            None => format!("{} — click to mount", dev.device.display()),
+        };
+        let resp = resp.on_hover_text(tip);
+        if is_current {
+            ui.painter().rect_filled(rect, 9.0, pal.selected);
+            let bar = egui::Rect::from_min_size(
+                egui::pos2(rect.left() + 3.0, rect.top() + 8.0),
+                egui::vec2(3.0, rect.height() - 16.0),
+            );
+            ui.painter().rect_filled(bar, 1.5, pal.accent);
+        } else if resp.hovered() {
+            ui.painter().rect_filled(rect, 9.0, pal.hover);
+        }
+        let chip = egui::Rect::from_min_size(
+            egui::pos2(rect.left() + 8.0, rect.center().y - 15.0),
+            egui::vec2(30.0, 30.0),
+        );
+        ui.painter().rect_filled(chip, 9.0, if is_current { pal.surface2 } else { pal.surface });
+        ui.painter().text(chip.center(), egui::Align2::CENTER_CENTER, "💾",
+            egui::FontId::proportional(15.0),
+            if is_current { pal.accent_soft } else { pal.muted });
+        let label = if busy {
+            format!("{} …", dev.label)
+        } else {
+            dev.label.clone()
+        };
+        ui.painter().text(
+            egui::pos2(rect.left() + 48.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            truncate_to(&label, if mounted { 20 } else { 24 }),
+            egui::FontId::proportional(14.5),
+            if is_current { pal.text } else { pal.muted },
+        );
+        // Eject button for mounted devices only.
+        let mut eject_clicked = false;
+        if mounted && !busy {
+            let er = egui::Rect::from_center_size(
+                egui::pos2(rect.right() - 16.0, rect.center().y),
+                egui::vec2(26.0, 26.0),
+            );
+            let eresp = ui.interact(er, ui.id().with(("eject", &dev.device)), egui::Sense::click());
+            if eresp.hovered() {
+                ui.painter().rect_filled(er, 7.0, pal.surface2);
+            }
+            ui.painter().text(er.center(), egui::Align2::CENTER_CENTER, "⏏",
+                egui::FontId::proportional(13.0), pal.muted);
+            eject_clicked = eresp.clicked();
+            if eject_clicked {
+                acts.borrow_mut().push(Act::UnmountDevice(dev.device.clone()));
+            }
+        }
+        resp.context_menu(|ui| {
+            if mounted {
+                if ui.button("Open").clicked() {
+                    acts.borrow_mut().push(Act::MountDevice(dev.device.clone()));
+                    ui.close_menu();
+                }
+                if ui.button("Eject").clicked() {
+                    acts.borrow_mut().push(Act::UnmountDevice(dev.device.clone()));
+                    ui.close_menu();
+                }
+            } else if ui.button("Mount and open").clicked() {
+                acts.borrow_mut().push(Act::MountDevice(dev.device.clone()));
+                ui.close_menu();
+            }
+        });
+        if resp.clicked() && !eject_clicked {
+            acts.borrow_mut().push(Act::MountDevice(dev.device.clone()));
         }
     }
 
@@ -9707,7 +9888,7 @@ mod tests {
         assert_eq!(file_shortcut(false,false,Some(Key::C),false,false,false,false), None);
         assert_eq!(fmt_eta(Some(12.0)), "12s left");
         assert_eq!(fmt_eta(Some(125.0)), "2m 05s left");
-        assert_eq!(fmt_eta(None), "estimating…");
+        assert_eq!(fmt_eta(None), "Calculating…");
     }
 
     #[test]

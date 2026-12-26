@@ -377,6 +377,282 @@ fn parse_mounts(text: &str) -> Vec<(String, PathBuf)> {
     out
 }
 
+// ---------- Removable devices (pendrives, SD cards) ----------
+// A pendrive Mint has not mounted yet has no /proc/mounts entry, so
+// mounts() alone makes it invisible (3.0.4 bug: Tasvir's exFAT stick
+// only appeared after Nemo mounted it). Enumerate block devices with
+// lsblk and show unmounted removable partitions too; clicking one
+// mounts it via udisks (polkit, GUI session) and opens it.
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Device {
+    pub label: String,
+    pub device: PathBuf,
+    pub mountpoint: Option<PathBuf>,
+    pub fstype: String,
+}
+
+/// Strict allowlist for device paths we will hand to udisksctl/gio.
+/// Anything else (label tricks, ../, shell metachars, loop/ram) is
+/// refused before a command is ever built. Commands are argv arrays,
+/// never shell strings, so labels can never inject.
+pub fn valid_device_path(p: &Path) -> bool {
+    let Some(name) = p.strip_prefix("/dev").ok().and_then(|r| r.to_str()) else {
+        return false;
+    };
+    if name.is_empty() || name.contains('/') {
+        return false;
+    }
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if let Some(rest) = name.strip_prefix("sd") {
+        // sda, sda1, sdaa12
+        let (letters, nums) = rest.split_at(rest.find(|c: char| c.is_ascii_digit()).unwrap_or(rest.len()));
+        return !letters.is_empty()
+            && letters.bytes().all(|b| b.is_ascii_lowercase())
+            && (nums.is_empty() || digits(nums));
+    }
+    if let Some(rest) = name.strip_prefix("nvme") {
+        // nvme0n1, nvme0n1p2 (removable NVMe enclosures)
+        let Some((a, b)) = rest.split_once('n') else { return false };
+        if !digits(a) { return false; }
+        return match b.split_once('p') {
+            Some((n, part)) => digits(n) && digits(part),
+            None => digits(b),
+        };
+    }
+    if let Some(rest) = name.strip_prefix("mmcblk") {
+        return match rest.split_once('p') {
+            Some((n, part)) => digits(n) && digits(part),
+            None => digits(rest),
+        };
+    }
+    false
+}
+
+/// Parse one `lsblk -P` line: KEY="value" pairs, values may contain
+/// spaces and backslash-escaped quotes/backslashes.
+fn parse_pairs(line: &str) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i] == b' ' { i += 1; }
+        let start = i;
+        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') { i += 1; }
+        if start == i || i + 1 >= bytes.len() || &line[i..i + 2] != "=\"" {
+            break;
+        }
+        let key = line[start..i].to_string();
+        i += 2;
+        let mut val = String::new();
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\\' if i + 1 < bytes.len() => {
+                    val.push(bytes[i + 1] as char);
+                    i += 2;
+                }
+                b'"' => { i += 1; break; }
+                _ => {
+                    // Copy one UTF-8 char.
+                    let ch_len = line[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+                    val.push_str(&line[i..i + ch_len]);
+                    i += ch_len;
+                }
+            }
+        }
+        out.insert(key, val);
+    }
+    out
+}
+
+fn device_label(label: &str, size: &str, fstype: &str) -> String {
+    let label = label.trim();
+    if !label.is_empty() {
+        return label.to_string();
+    }
+    // No label (Tasvir's stick): "58.6 GB exFAT", like Nemo's fallback.
+    let size = size.trim();
+    let pretty_size = match size.chars().last() {
+        Some(c @ ('K' | 'M' | 'G' | 'T')) => format!("{} {}B", &size[..size.len() - 1], c),
+        _ => size.to_string(),
+    };
+    match (pretty_size.is_empty(), fstype.is_empty()) {
+        (false, false) => format!("{pretty_size} {fstype}"),
+        (false, true) => pretty_size,
+        (true, false) => format!("USB Drive ({fstype})"),
+        (true, true) => "USB Drive".to_string(),
+    }
+}
+
+/// Removable partitions from `lsblk -P` output. Mounted ones are kept
+/// only under /media, /run/media or /mnt (never /, /boot, swap);
+/// unmounted ones are the whole point. System disks are excluded by
+/// the removable/hotplug/USB flags.
+pub fn parse_lsblk_devices(text: &str) -> Vec<Device> {
+    let mut out: Vec<Device> = Vec::new();
+    for line in text.lines() {
+        let f = parse_pairs(line);
+        let get = |k: &str| f.get(k).map(|s| s.as_str()).unwrap_or("");
+        let fstype = get("FSTYPE");
+        if fstype.is_empty()
+            || matches!(fstype, "swap" | "crypto_LUKS" | "LVM2_member" | "linux_raid_member")
+        {
+            continue;
+        }
+        if !matches!(get("TYPE"), "part" | "disk") {
+            continue;
+        }
+        let removable = get("RM") == "1" || get("HOTPLUG") == "1" || get("TRAN") == "usb";
+        if !removable {
+            continue;
+        }
+        let device = PathBuf::from(get("PATH"));
+        if !valid_device_path(&device) {
+            continue;
+        }
+        let mp = get("MOUNTPOINT");
+        let mountpoint = if mp.is_empty() || mp == "[SWAP]" {
+            None
+        } else if mp.starts_with("/media/") || mp.starts_with("/run/media/") || mp.starts_with("/mnt/") {
+            Some(PathBuf::from(mp))
+        } else {
+            continue; // mounted as a system path: not a sidebar device
+        };
+        if out.iter().any(|d: &Device| d.device == device) {
+            continue;
+        }
+        out.push(Device {
+            label: device_label(get("LABEL"), get("SIZE"), fstype),
+            device,
+            mountpoint,
+            fstype: fstype.to_string(),
+        });
+    }
+    out.sort_by(|a, b| a.label.cmp(&b.label).then(a.device.cmp(&b.device)));
+    out
+}
+
+pub fn devices() -> Vec<Device> {
+    match Command::new("lsblk")
+        .args(["-P", "-o", "NAME,PATH,TYPE,FSTYPE,LABEL,SIZE,MOUNTPOINT,RM,HOTPLUG,TRAN"])
+        .output()
+    {
+        Ok(o) if o.status.success() => parse_lsblk_devices(&String::from_utf8_lossy(&o.stdout)),
+        _ => Vec::new(),
+    }
+}
+
+/// Mounted sidebar entries that are not already a Device (gvfs/network
+/// and /mnt mounts lsblk does not call removable). Dedupe by path so a
+/// mounted pendrive appears exactly once.
+pub fn extra_mounts(
+    devices: &[Device],
+    mounts: Vec<(String, PathBuf)>,
+) -> Vec<(String, PathBuf)> {
+    let shown: HashSet<&Path> = devices
+        .iter()
+        .filter_map(|d| d.mountpoint.as_deref())
+        .collect();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    mounts
+        .into_iter()
+        .filter(|(_, p)| !shown.contains(p.as_path()) && seen.insert(p.clone()))
+        .collect()
+}
+
+fn run_with_timeout(mut cmd: Command, secs: u64) -> Result<std::process::Output, String> {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return child.wait_with_output().map_err(|e| e.to_string()),
+            Ok(None) => {
+                if std::time::Instant::now() > deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("timed out".to_string());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+}
+
+/// "Mounted /dev/sda1 at /run/media/austro/7BB4-9139" (also the
+/// already-mounted error form) -> mountpoint.
+fn parse_mounted_at(text: &str) -> Option<PathBuf> {
+    let idx = text.rfind(" at ")?;
+    let path = text[idx + 4..].trim().trim_end_matches('.');
+    if path.starts_with('/') {
+        Some(PathBuf::from(path))
+    } else {
+        None
+    }
+}
+
+pub fn mount_device(device: &Path) -> Result<PathBuf, String> {
+    if !valid_device_path(device) {
+        return Err(format!("Refusing to mount {}", device.display()));
+    }
+    // Already mounted (e.g. Nemo beat us to it): just open it.
+    if let Some(d) = devices().into_iter().find(|d| d.device == device) {
+        if let Some(mp) = d.mountpoint {
+            return Ok(mp);
+        }
+    }
+    let mut cmd = Command::new("udisksctl");
+    cmd.args(["mount", "-b"]).arg(device);
+    match run_with_timeout(cmd, 60) {
+        Ok(o) => {
+            let stdout = String::from_utf8_lossy(&o.stdout);
+            let stderr = String::from_utf8_lossy(&o.stderr);
+            if let Some(mp) = parse_mounted_at(&stdout).or_else(|| parse_mounted_at(&stderr)) {
+                return Ok(mp);
+            }
+            if o.status.success() {
+                // Mounted but path unparsed: re-enumerate.
+                if let Some(mp) = devices()
+                    .into_iter()
+                    .find(|d| d.device == device)
+                    .and_then(|d| d.mountpoint)
+                {
+                    return Ok(mp);
+                }
+            }
+            let msg = stderr.trim();
+            Err(if msg.is_empty() {
+                "Could not mount device".to_string()
+            } else {
+                msg.lines().last().unwrap_or(msg).to_string()
+            })
+        }
+        Err(e) => Err(format!("Could not mount device: {e}")),
+    }
+}
+
+pub fn unmount_device(device: &Path) -> Result<(), String> {
+    if !valid_device_path(device) {
+        return Err(format!("Refusing to unmount {}", device.display()));
+    }
+    let mut cmd = Command::new("udisksctl");
+    cmd.args(["unmount", "-b"]).arg(device);
+    match run_with_timeout(cmd, 60) {
+        Ok(o) if o.status.success() => Ok(()),
+        Ok(o) => {
+            let stderr = String::from_utf8_lossy(&o.stderr);
+            let msg = stderr.trim();
+            Err(if msg.is_empty() {
+                "Could not eject device (files may be in use)".to_string()
+            } else {
+                msg.lines().last().unwrap_or(msg).to_string()
+            })
+        }
+        Err(e) => Err(format!("Could not eject device: {e}")),
+    }
+}
+
 // ---------- Trash restore ----------
 /// The home Trash directory, honouring `XDG_DATA_HOME`
 /// (`$XDG_DATA_HOME/Trash`, else `~/.local/share/Trash`) so listing and
@@ -716,6 +992,57 @@ mod tests {
         assert!(!marker.exists(), "repo-configured fsmonitor must never execute");
         assert!(info.status.contains_key(&base.join("tracked.txt")), "{:?}", info.status);
         let _ = fs::remove_dir_all(&base);
+    }
+    #[test]
+    fn unmounted_exfat_pendrive_is_listed() {
+        // Tasvir's stick, 2026-12-27: connected, exFAT, no label,
+        // NOT mounted. 3.0.4 hid it; it must appear in Devices.
+        let text = concat!(
+            "NAME=\"sda\" PATH=\"/dev/sda\" TYPE=\"disk\" FSTYPE=\"\" LABEL=\"\" SIZE=\"58.6G\" MOUNTPOINT=\"\" RM=\"1\" HOTPLUG=\"1\" TRAN=\"usb\"\n",
+            "NAME=\"sda1\" PATH=\"/dev/sda1\" TYPE=\"part\" FSTYPE=\"exfat\" LABEL=\"\" SIZE=\"58.6G\" MOUNTPOINT=\"\" RM=\"1\" HOTPLUG=\"1\" TRAN=\"\"\n",
+            "NAME=\"nvme0n1p1\" PATH=\"/dev/nvme0n1p1\" TYPE=\"part\" FSTYPE=\"vfat\" LABEL=\"\" SIZE=\"512M\" MOUNTPOINT=\"/boot/efi\" RM=\"0\" HOTPLUG=\"0\" TRAN=\"nvme\"\n",
+            "NAME=\"nvme0n1p2\" PATH=\"/dev/nvme0n1p2\" TYPE=\"part\" FSTYPE=\"ext4\" LABEL=\"\" SIZE=\"476.4G\" MOUNTPOINT=\"/\" RM=\"0\" HOTPLUG=\"0\" TRAN=\"nvme\"\n",
+        );
+        let devs = parse_lsblk_devices(text);
+        assert_eq!(devs.len(), 1, "{devs:?}");
+        assert_eq!(devs[0].device, PathBuf::from("/dev/sda1"));
+        assert_eq!(devs[0].mountpoint, None);
+        assert_eq!(devs[0].label, "58.6 GB exfat");
+    }
+    #[test]
+    fn mounted_pendrive_dedupes_with_mounts() {
+        let text = "NAME=\"sda1\" PATH=\"/dev/sda1\" TYPE=\"part\" FSTYPE=\"exfat\" LABEL=\"My Stick\" SIZE=\"58.6G\" MOUNTPOINT=\"/run/media/austro/7BB4-9139\" RM=\"1\" HOTPLUG=\"1\" TRAN=\"\"\n";
+        let devs = parse_lsblk_devices(text);
+        assert_eq!(devs.len(), 1);
+        assert_eq!(devs[0].label, "My Stick");
+        assert_eq!(devs[0].mountpoint, Some(PathBuf::from("/run/media/austro/7BB4-9139")));
+        // Same path from /proc/mounts + gvfs must not duplicate the row.
+        let extra = extra_mounts(&devs, vec![
+            ("7BB4-9139".into(), PathBuf::from("/run/media/austro/7BB4-9139")),
+            ("nas".into(), PathBuf::from("/run/user/1000/gvfs/smb-share:server=nas")),
+            ("nas".into(), PathBuf::from("/run/user/1000/gvfs/smb-share:server=nas")),
+        ]);
+        assert_eq!(extra.len(), 1, "{extra:?}");
+        assert_eq!(extra[0].0, "nas");
+    }
+    #[test]
+    fn device_path_allowlist_and_label_parsing() {
+        for ok in ["/dev/sda", "/dev/sda1", "/dev/sdaa12", "/dev/nvme0n1", "/dev/nvme0n1p2", "/dev/mmcblk0p1"] {
+            assert!(valid_device_path(Path::new(ok)), "{ok}");
+        }
+        for bad in ["/dev/sda1;rm", "/dev/../etc/passwd", "/dev/loop0", "/dev/ram0",
+                    "/etc/passwd", "/dev/sd", "/dev/nvme0", "/dev/mmcblk", "sda1", "/dev/sda1/x"] {
+            assert!(!valid_device_path(Path::new(bad)), "{bad}");
+        }
+        // Label with spaces/quotes parses as one value, never a command.
+        let text = "NAME=\"sdb1\" PATH=\"/dev/sdb1\" TYPE=\"part\" FSTYPE=\"vfat\" LABEL=\"My \\\"USB\\\" Stick\" SIZE=\"16G\" MOUNTPOINT=\"\" RM=\"1\" HOTPLUG=\"1\" TRAN=\"\"\n";
+        let devs = parse_lsblk_devices(text);
+        assert_eq!(devs.len(), 1, "{devs:?}");
+        assert_eq!(devs[0].label, "My \"USB\" Stick");
+        assert_eq!(
+            parse_mounted_at("Mounted /dev/sda1 at /run/media/austro/7BB4-9139."),
+            Some(PathBuf::from("/run/media/austro/7BB4-9139"))
+        );
     }
     #[test]
     fn trash_dir_honours_xdg_data_home() {
