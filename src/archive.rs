@@ -17,7 +17,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Write};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -38,6 +38,17 @@ pub enum ArchiveKind { Zip, Tar, TarGz, TarXz, TarZst, TarBz2, Ext }
 
 pub fn archive_kind(path: &Path) -> Option<ArchiveKind> {
     let name = path.file_name()?.to_string_lossy().to_lowercase();
+    // First part of a split archive (what create_archive's split option
+    // produces): only .001 is openable, and it must go through the
+    // external tool — a split ZIP's central directory lives in the last
+    // part, so the native ZIP reader cannot open part one alone.
+    if let Some(base) = name.strip_suffix(".001") {
+        return if base.ends_with(".zip") || base.ends_with(".7z") || base.ends_with(".rar") {
+            Some(ArchiveKind::Ext)
+        } else {
+            None
+        };
+    }
     if name.ends_with(".zip") { Some(ArchiveKind::Zip) }
     else if name.ends_with(".tar.gz") || name.ends_with(".tgz") { Some(ArchiveKind::TarGz) }
     else if name.ends_with(".tar.xz") || name.ends_with(".txz") { Some(ArchiveKind::TarXz) }
@@ -184,13 +195,15 @@ fn check_ctl(ctl: &OpControl) -> Result<(), String> {
 }
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-/// Fresh unique directory inside `parent` (create_dir is the atomic claim).
+/// Fresh unique private (0700) directory inside `parent` (create_dir is
+/// the atomic claim). Staging/cache contents must not be readable by
+/// other local users while an operation is in flight.
 fn unique_temp_dir(parent: &Path, tag: &str) -> Result<PathBuf, String> {
     for _ in 0..100 {
         let n = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
         let cand = parent.join(format!(".astro-{tag}-{}-{n}-{nanos:x}", std::process::id()));
-        match fs::create_dir(&cand) {
+        match fs::DirBuilder::new().mode(0o700).create(&cand) {
             Ok(()) => return Ok(cand),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(format!("cannot create temporary folder in {}: {e}", parent.display())),
@@ -449,6 +462,7 @@ pub fn list_archive(path: &Path) -> Result<Vec<ArchiveEntry>, String> {
         ArchiveKind::Zip => {
             let f = fs::File::open(path).map_err(|e| e.to_string())?;
             let mut ar = zip::ZipArchive::new(f).map_err(|e| e.to_string())?;
+            check_entry_count(ar.len())?;
             let mut out = Vec::with_capacity(ar.len());
             for i in 0..ar.len() {
                 let e = ar.by_index(i).map_err(|e| e.to_string())?;
@@ -463,13 +477,17 @@ pub fn list_archive(path: &Path) -> Result<Vec<ArchiveEntry>, String> {
         ArchiveKind::Ext => {
             // 7z/RAR/ISO via 7z/bsdtar CLI (media2), graceful install hint.
             let entries = crate::media2::list_ext_archive(path)?;
+            check_entry_count(entries.len())?;
             Ok(entries.into_iter().filter_map(|e| clean_inner(&e.name).map(|inner| ArchiveEntry { inner, is_dir: e.is_dir, size: e.size, modified: e.modified })).collect())
         }
         kind if is_tar_kind(kind) => {
             let reader = tar_reader(path, kind)?;
             let mut ar = tar::Archive::new(reader);
             let mut out = Vec::new();
+            let mut count = 0usize;
             for entry in ar.entries().map_err(|e| e.to_string())? {
+                count += 1;
+                check_entry_count(count)?;
                 let e = entry.map_err(|e| e.to_string())?;
                 let raw = e.path().map_err(|e| e.to_string())?.to_string_lossy().into_owned();
                 let is_dir = e.header().entry_type().is_dir() || raw.ends_with('/');
@@ -522,6 +540,20 @@ fn safe_join(dest: &Path, inner: &str) -> Option<PathBuf> {
 
 const MAX_TOTAL_EXTRACT: u64 = 20 * 1024 * 1024 * 1024; // zip-bomb guard
 const MAX_RATIO: u64 = 200;
+/// Entry-count cap for listing/extraction: a crafted archive with
+/// millions of tiny entries exhausts memory/inodes long before the byte
+/// cap trips. Matches media2's listing cap.
+pub(crate) const MAX_ARCHIVE_ENTRIES: usize = 100_000;
+
+fn check_entry_count(count: usize) -> Result<(), String> {
+    if count > MAX_ARCHIVE_ENTRIES {
+        Err(format!(
+            "archive has more than {MAX_ARCHIVE_ENTRIES} entries — refused for safety"
+        ))
+    } else {
+        Ok(())
+    }
+}
 /// Cap for opening a single entry into the temp cache.
 const MAX_ENTRY_TEMP: u64 = 4 * 1024 * 1024 * 1024;
 
@@ -632,6 +664,11 @@ struct ScanEntry {
     kind: ScanKind,
 }
 
+/// Deepest folder nesting the compress scan will descend. The scan is
+/// iterative (explicit stack), so this is a sanity bound on inner path
+/// length, not a stack-overflow guard.
+const MAX_SCAN_DEPTH: usize = 512;
+
 fn scan_one(
     src: &Path,
     inner: String,
@@ -639,38 +676,60 @@ fn scan_one(
     total_bytes: &mut u64,
     total_files: &mut u64,
 ) -> Result<(), String> {
-    let md = fs::symlink_metadata(src)
-        .map_err(|e| format!("{}: {e}", src.display()))?;
-    let ft = md.file_type();
-    if ft.is_symlink() {
-        let target = fs::read_link(src).map_err(|e| format!("{}: {e}", src.display()))?;
-        out.push(ScanEntry { src: src.to_path_buf(), inner, kind: ScanKind::Symlink { target, mtime: md.mtime() } });
-    } else if ft.is_dir() {
-        out.push(ScanEntry {
-            src: src.to_path_buf(),
-            inner: inner.clone(),
-            kind: ScanKind::Dir { mode: md.permissions().mode(), mtime: md.mtime() },
-        });
-        let rd = fs::read_dir(src)
-            .map_err(|e| format!("{}: could not read folder ({e})", src.display()))?;
-        let mut children: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
-        children.sort();
-        for child in children {
-            let name = child.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
-                format!("{}: file name is not valid UTF-8 — cannot store it safely in an archive", child.display())
-            })?;
-            scan_one(&child, format!("{inner}/{name}"), out, total_bytes, total_files)?;
+    // Iterative pre-order walk (sorted children, parent before contents —
+    // same order the old recursion produced) so deeply nested trees
+    // cannot overflow the call stack.
+    let mut stack: Vec<(PathBuf, String, usize)> = vec![(src.to_path_buf(), inner, 0)];
+    while let Some((src, inner, depth)) = stack.pop() {
+        if depth > MAX_SCAN_DEPTH {
+            return Err(format!(
+                "{}: folder nesting is deeper than {MAX_SCAN_DEPTH} levels — cannot compress safely",
+                src.display()
+            ));
         }
-    } else if ft.is_file() {
-        *total_bytes = total_bytes.saturating_add(md.len());
-        *total_files += 1;
-        out.push(ScanEntry {
-            src: src.to_path_buf(),
-            inner,
-            kind: ScanKind::File { size: md.len(), mode: md.permissions().mode(), mtime: md.mtime() },
-        });
-    } else {
-        return Err(format!("{}: special files (device/fifo/socket) cannot be compressed", src.display()));
+        let md = fs::symlink_metadata(&src)
+            .map_err(|e| format!("{}: {e}", src.display()))?;
+        let ft = md.file_type();
+        if ft.is_symlink() {
+            let target = fs::read_link(&src).map_err(|e| format!("{}: {e}", src.display()))?;
+            out.push(ScanEntry { src: src.clone(), inner, kind: ScanKind::Symlink { target, mtime: md.mtime() } });
+        } else if ft.is_dir() {
+            out.push(ScanEntry {
+                src: src.clone(),
+                inner: inner.clone(),
+                kind: ScanKind::Dir { mode: md.permissions().mode(), mtime: md.mtime() },
+            });
+            let rd = fs::read_dir(&src)
+                .map_err(|e| format!("{}: could not read folder ({e})", src.display()))?;
+            // Propagate per-entry read errors: silently skipping an entry
+            // (the old flatten()) would produce an archive missing files
+            // with no indication anything was left out.
+            let mut children: Vec<PathBuf> = Vec::new();
+            for entry in rd {
+                let entry = entry.map_err(|e| {
+                    format!("{}: could not read folder entry ({e})", src.display())
+                })?;
+                children.push(entry.path());
+            }
+            children.sort();
+            // Push reversed so children pop in sorted order.
+            for child in children.into_iter().rev() {
+                let name = child.file_name().and_then(|n| n.to_str()).map(|n| n.to_string()).ok_or_else(|| {
+                    format!("{}: file name is not valid UTF-8 — cannot store it safely in an archive", child.display())
+                })?;
+                stack.push((child, format!("{inner}/{name}"), depth + 1));
+            }
+        } else if ft.is_file() {
+            *total_bytes = total_bytes.saturating_add(md.len());
+            *total_files += 1;
+            out.push(ScanEntry {
+                src: src.clone(),
+                inner,
+                kind: ScanKind::File { size: md.len(), mode: md.permissions().mode(), mtime: md.mtime() },
+            });
+        } else {
+            return Err(format!("{}: special files (device/fifo/socket) cannot be compressed", src.display()));
+        }
     }
     Ok(())
 }
@@ -933,6 +992,26 @@ fn seven_zip_level(level: u8) -> u8 {
     }
 }
 
+/// Argument for one top-level source name passed to 7-Zip. 7z treats
+/// `*`/`?` in a file argument as a wildcard pattern even after `--`, so
+/// a name containing them could silently pull in *other* files that
+/// match the pattern — refuse it with a clear error instead. (Names
+/// nested inside a selected folder are fine: 7z stores those literally.)
+/// A dash-leading name is passed as `./name` so 7z cannot read it as a
+/// switch.
+fn seven_zip_source_arg(name: &str) -> Result<String, String> {
+    if name.contains(['*', '?']) {
+        return Err(format!(
+            "“{name}” contains a wildcard character (* or ?) — 7-Zip would treat it as a pattern and may include other files. Rename it first, or use ZIP/TAR format"
+        ));
+    }
+    if name.starts_with('-') {
+        Ok(format!("./{name}"))
+    } else {
+        Ok(name.to_string())
+    }
+}
+
 /// Create via external 7-Zip (7Z always; ZIP when password/split asked).
 /// Sources sharing one parent are passed by name from that folder (links
 /// preserved with -snl); mixed parents are staged as symlinks and 7z
@@ -948,9 +1027,14 @@ fn create_with_7z(
     rep: &mut Reporter,
 ) -> Result<(), String> {
     let exe = seven_zip_tool().ok_or("7Z needs 7-Zip — install p7zip-full")?;
+    // Validate top-level names before creating any staging folder.
+    let source_args: Vec<String> = paths
+        .iter()
+        .map(|p| seven_zip_source_arg(&p.file_name().unwrap_or_default().to_string_lossy()))
+        .collect::<Result<_, _>>()?;
     let parents: HashSet<Option<PathBuf>> =
         paths.iter().map(|p| p.parent().map(|x| x.to_path_buf())).collect();
-    let (work_dir, names, staging): (PathBuf, Vec<String>, Option<PathBuf>) =
+    let (work_dir, _names, staging): (PathBuf, Vec<String>, Option<PathBuf>) =
         if parents.len() == 1 {
             let parent = paths[0].parent().map(|p| p.to_path_buf())
                 .ok_or("selected item has no parent folder")?;
@@ -1003,7 +1087,7 @@ fn create_with_7z(
         cmd.arg(format!("-v{mb}m"));
     }
     cmd.arg("--").arg(tmp_out);
-    for n in &names {
+    for n in &source_args {
         cmd.arg(n);
     }
     cmd.current_dir(&work_dir);
@@ -1184,7 +1268,27 @@ pub fn create_zip(paths: &[PathBuf], dest: &Path) -> Result<(), String> {
 /// archive bombs (with a floor so small, very compressible archives
 /// of e.g. zero-filled files still extract).
 fn extract_cap(archive_path: &Path) -> u64 {
-    let archive_size = fs::metadata(archive_path).map(|m| m.len()).unwrap_or(0);
+    let mut archive_size = fs::metadata(archive_path).map(|m| m.len()).unwrap_or(0);
+    // Split archive: the ratio guard must see every part's size, not
+    // just the first part's, or a legitimately large split archive
+    // trips the cap.
+    let name = archive_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    if let Some(base) = name.strip_suffix(".001") {
+        if let Some(parent) = archive_path.parent() {
+            if let Ok(rd) = fs::read_dir(parent) {
+                let mut total = 0u64;
+                for e in rd.flatten() {
+                    let n = e.file_name().to_string_lossy().into_owned();
+                    if let Some(suffix) = n.strip_prefix(base).and_then(|s| s.strip_prefix('.')) {
+                        if suffix.len() == 3 && suffix.bytes().all(|b| b.is_ascii_digit()) {
+                            total = total.saturating_add(e.metadata().map(|m| m.len()).unwrap_or(0));
+                        }
+                    }
+                }
+                archive_size = archive_size.max(total);
+            }
+        }
+    }
     MAX_TOTAL_EXTRACT.min((archive_size.saturating_mul(MAX_RATIO)).max(1024 * 1024 * 1024))
 }
 
@@ -1196,6 +1300,13 @@ struct NameValidator {
 }
 impl NameValidator {
     fn check_ancestors(&self, inner: &str) -> Result<(), String> {
+        // One entry with thousands of path components would create
+        // thousands of folders; cap depth like the compress scan does.
+        if inner.matches('/').count() > MAX_SCAN_DEPTH {
+            return Err(format!(
+                "archive entry path is deeper than {MAX_SCAN_DEPTH} levels — refused"
+            ));
+        }
         let mut prefix = String::new();
         let parts: Vec<&str> = inner.split('/').collect();
         for part in &parts[..parts.len().saturating_sub(1)] {
@@ -1246,24 +1357,20 @@ impl NameValidator {
 }
 
 /// Would a symlink at `inner` (inside staging) pointing to `target`
-/// stay inside the staging tree? Absolute targets never do.
-fn symlink_stays_inside(inner: &str, target: &Path) -> bool {
+/// stay inside the staging tree? Absolute targets never do, and any
+/// `..` component is refused outright: lexical depth counting is not
+/// containment once links chain — e.g. `p/q -> ..` (lexically the root)
+/// plus `r -> p/q/../..` resolves *above* the root, because `p/q`
+/// resolves first and the following `..` climbs from there. With no
+/// `..` and no absolute target, every link in a chain only descends,
+/// so the chain cannot leave the tree.
+fn symlink_stays_inside(_inner: &str, target: &Path) -> bool {
     if target.is_absolute() {
         return false;
     }
-    let mut depth: i64 = inner.matches('/').count() as i64; // parent depth
-    for comp in target.components() {
-        match comp {
-            Component::Normal(_) => depth += 1,
-            Component::ParentDir => {
-                depth -= 1;
-                if depth < 0 { return false; }
-            }
-            Component::CurDir => {}
-            _ => return false,
-        }
-    }
-    true
+    target.components().all(|comp| {
+        matches!(comp, Component::Normal(_) | Component::CurDir)
+    })
 }
 
 /// Chunked copy with progress, pause/cancel and a hard byte cap
@@ -1317,6 +1424,7 @@ fn extract_zip_into(
 ) -> Result<(), String> {
     let f = fs::File::open(path).map_err(|e| e.to_string())?;
     let mut ar = zip::ZipArchive::new(f).map_err(|e| e.to_string())?;
+    check_entry_count(ar.len())?;
     // Totals from headers (progress only; the cap uses actual bytes).
     let (mut total_bytes, mut total_files) = (0u64, 0u64);
     for i in 0..ar.len() {
@@ -1415,8 +1523,11 @@ fn extract_tar_into(
     // time); progress shows done bytes/files, speed and elapsed.
     let reader = tar_reader(path, kind)?;
     let mut ar = tar::Archive::new(reader);
+    let mut count = 0usize;
     for entry in ar.entries().map_err(|e| e.to_string())? {
         check_ctl(ctl)?;
+        count += 1;
+        check_entry_count(count)?;
         let mut entry = entry.map_err(|e| e.to_string())?;
         let raw = entry.path().map_err(|e| e.to_string())?.to_string_lossy().into_owned();
         if raw_name_unsafe(&raw) {
@@ -1556,9 +1667,26 @@ fn isolated_link_target(
     target
 }
 
-/// External formats (7Z/RAR/ISO): listed and validated first, extracted
-/// into staging by 7z/bsdtar under a live size cap with cancel, then the
-/// staging tree is checked against the listing before commit.
+/// Refuse an external archive whose *raw* listing (names exactly as the
+/// tool reported them) contains an unsafe name or too many entries.
+/// This must run on the raw listing, before the extraction tool sees
+/// the archive: the cleaned listing strips a leading `/` and drops
+/// `..` entries, which would hide exactly the entries the tool would
+/// then write outside staging.
+fn check_ext_raw_entries(entries: &[crate::media2::ExtArchiveEntry]) -> Result<(), String> {
+    check_entry_count(entries.len())?;
+    for e in entries {
+        if raw_name_unsafe(&e.name) {
+            return Err(format!("unsafe entry name “{}” — extraction refused", e.name));
+        }
+    }
+    Ok(())
+}
+
+/// External formats (7Z/RAR/ISO/split): raw-listed and validated first,
+/// extracted into staging by 7z/bsdtar under a live size cap with
+/// cancel, then the staging tree is checked against the listing
+/// before commit.
 fn extract_ext_into(
     path: &Path,
     staging: &Path,
@@ -1566,7 +1694,8 @@ fn extract_ext_into(
     rep: &mut Reporter,
     st: &mut ExtractState,
 ) -> Result<(), String> {
-    let entries = crate::media2::list_ext_archive(path)?;
+    let entries = crate::media2::list_ext_archive_raw(path)?;
+    check_ext_raw_entries(&entries)?;
     let (mut total_bytes, mut total_files) = (0u64, 0u64);
     let mut expected_files: HashSet<String> = HashSet::new();
     let mut expected_dirs: HashSet<String> = HashSet::new();
@@ -1737,7 +1866,11 @@ fn commit_staging(staging: &Path, dest: &Path) -> Result<(), String> {
         Err(_) => {
             // Fast path: whole-tree rename (same filesystem by design).
             fs::rename(staging, dest)
-                .map_err(|e| format!("cannot move extracted files into {}: {e}", dest.display()))
+                .map_err(|e| format!("cannot move extracted files into {}: {e}", dest.display()))?;
+            // Staging is private (0700) while extracting; the committed
+            // folder gets the normal folder mode.
+            let _ = fs::set_permissions(dest, fs::Permissions::from_mode(0o755));
+            Ok(())
         }
         Ok(md) if md.is_dir() && !md.file_type().is_symlink() => {
             let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new(); // (in dest, back in staging)
@@ -1821,6 +1954,25 @@ pub fn extract_archive(path: &Path, dest: &Path) -> Result<usize, String> {
     extract_archive_progress(path, dest, &ctl, &mut |_| {})
 }
 
+/// Create `dir` (and parents) and force it private (0700) — cache dirs
+/// hold extracted file contents other local users must not read.
+fn ensure_private_dir(dir: &Path) -> Result<(), String> {
+    fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+        .map_err(|e| format!("cannot make {} private: {e}", dir.display()))
+}
+
+/// Create a fresh private (0600) file; create_new so a planted symlink
+/// at the path is never followed.
+fn create_private_file(path: &Path) -> Result<fs::File, String> {
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|e| e.to_string())
+}
+
 /// Extract one entry to a private cache file for opening. The returned
 /// path keeps the entry's file name so the right app opens it.
 pub fn extract_entry_to_temp(archive_path: &Path, inner: &str) -> Result<PathBuf, String> {
@@ -1834,7 +1986,10 @@ pub fn extract_entry_to_temp(archive_path: &Path, inner: &str) -> Result<PathBuf
         })
         .join("astro-files")
         .join("archive-temp");
-    fs::create_dir_all(&cache_root).map_err(|e| e.to_string())?;
+    if let Some(app_cache) = cache_root.parent() {
+        ensure_private_dir(app_cache)?;
+    }
+    ensure_private_dir(&cache_root)?;
     // Best-effort prune of day-old cache dirs so this cannot grow forever.
     if let Ok(rd) = fs::read_dir(&cache_root) {
         let cutoff = SystemTime::now() - Duration::from_secs(24 * 3600);
@@ -1851,6 +2006,7 @@ pub fn extract_entry_to_temp(archive_path: &Path, inner: &str) -> Result<PathBuf
             ArchiveKind::Zip => {
                 let f = fs::File::open(archive_path).map_err(|e| e.to_string())?;
                 let mut ar = zip::ZipArchive::new(f).map_err(|e| e.to_string())?;
+                check_entry_count(ar.len())?;
                 let mut found = false;
                 for i in 0..ar.len() {
                     let mut entry = ar.by_index(i).map_err(|e| e.to_string())?;
@@ -1864,7 +2020,7 @@ pub fn extract_entry_to_temp(archive_path: &Path, inner: &str) -> Result<PathBuf
                     if entry.encrypted() {
                         return Err("this ZIP is password-protected — not supported yet".into());
                     }
-                    let mut w = fs::File::create(&out).map_err(|e| e.to_string())?;
+                    let mut w = create_private_file(&out)?;
                     copy_capped(&mut entry, &mut w, MAX_ENTRY_TEMP)?;
                     found = true;
                     break;
@@ -1891,6 +2047,10 @@ pub fn extract_entry_to_temp(archive_path: &Path, inner: &str) -> Result<PathBuf
                         return Err("entry is larger than the safety limit — stopped".into());
                     }
                     fs::rename(&src, &out).or_else(|_| fs::copy(&src, &out).map(|_| ()))
+                        .map_err(|e| e.to_string())?;
+                    // Cache file is private regardless of the mode the
+                    // archive/tool gave the extracted entry.
+                    fs::set_permissions(&out, fs::Permissions::from_mode(0o600))
                         .map_err(|e| e.to_string())
                 });
                 let _ = fs::remove_dir_all(&stage);
@@ -1900,7 +2060,10 @@ pub fn extract_entry_to_temp(archive_path: &Path, inner: &str) -> Result<PathBuf
                 let reader = tar_reader(archive_path, tar_kind)?;
                 let mut ar = tar::Archive::new(reader);
                 let mut found = false;
+                let mut count = 0usize;
                 for entry in ar.entries().map_err(|e| e.to_string())? {
+                    count += 1;
+                    check_entry_count(count)?;
                     let mut entry = entry.map_err(|e| e.to_string())?;
                     let raw = entry.path().map_err(|e| e.to_string())?
                         .to_string_lossy().into_owned();
@@ -1910,7 +2073,7 @@ pub fn extract_entry_to_temp(archive_path: &Path, inner: &str) -> Result<PathBuf
                     if !entry.header().entry_type().is_file() {
                         return Err("that entry is not a regular file".into());
                     }
-                    let mut w = fs::File::create(&out).map_err(|e| e.to_string())?;
+                    let mut w = create_private_file(&out)?;
                     copy_capped(&mut entry, &mut w, MAX_ENTRY_TEMP)?;
                     found = true;
                     break;
@@ -2267,6 +2430,190 @@ mod tests {
         };
         assert!(create_archive(&[src], &root.join("x.tar.gz"), &opts,
             &OpControl::new(), &mut |_| {}).is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn split_archive_first_part_recognised() {
+        assert_eq!(archive_kind(Path::new("a.zip.001")), Some(ArchiveKind::Ext));
+        assert_eq!(archive_kind(Path::new("a.7z.001")), Some(ArchiveKind::Ext));
+        assert_eq!(archive_kind(Path::new("a.ZIP.001")), Some(ArchiveKind::Ext));
+        assert_eq!(archive_kind(Path::new("a.rar.001")), Some(ArchiveKind::Ext));
+        // Later parts are not openable alone; unrelated .001 is not an archive.
+        assert_eq!(archive_kind(Path::new("a.zip.002")), None);
+        assert_eq!(archive_kind(Path::new("a.tar.gz.001")), None);
+        assert_eq!(archive_kind(Path::new("a.001")), None);
+        assert!(is_archive(Path::new("backup.7z.001")));
+    }
+
+    #[test]
+    fn split_zip_opens_via_first_part() {
+        if seven_zip_tool().is_none() { return; }
+        let root = temp_root("split-open");
+        // Incompressible-ish data so a 1 MB split yields multiple parts.
+        let mut data = Vec::with_capacity(1_300_000);
+        let mut x: u32 = 0x1234_5678;
+        while data.len() < 1_300_000 {
+            x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+            data.extend_from_slice(&x.to_le_bytes());
+        }
+        let src = root.join("big.bin");
+        fs::write(&src, &data).unwrap();
+        let dest = root.join("split.zip");
+        let opts = CompressOptions {
+            format: CompressFormat::Zip, level: 0, password: None, split_mb: Some(1),
+        };
+        let created = create_archive(&[src], &dest, &opts, &OpControl::new(), &mut |_| {}).unwrap();
+        assert!(created.len() >= 2, "expected split parts: {created:?}");
+        assert!(created[0].to_string_lossy().ends_with(".zip.001"));
+        let entries = list_archive(&created[0]).unwrap();
+        assert!(entries.iter().any(|e| e.inner == "big.bin"), "{entries:?}");
+        let out = root.join("out");
+        extract_archive(&created[0], &out).unwrap();
+        assert_eq!(fs::read(out.join("big.bin")).unwrap(), data);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn seven_zip_wildcard_names_refused_dash_names_prefixed() {
+        assert!(seven_zip_source_arg("star*file.txt").unwrap_err().contains("wildcard"));
+        assert!(seven_zip_source_arg("what?.txt").unwrap_err().contains("Rename"));
+        assert_eq!(seven_zip_source_arg("-dash.txt").unwrap(), "./-dash.txt");
+        assert_eq!(seven_zip_source_arg("plain.txt").unwrap(), "plain.txt");
+        if seven_zip_tool().is_none() { return; }
+        let root = temp_root("7z-names");
+        fs::write(root.join("-dash.txt"), b"dash").unwrap();
+        fs::write(root.join("star*file.txt"), b"star").unwrap();
+        // Wildcard source: refused, no archive created.
+        let dest = root.join("wild.7z");
+        let err = create_archive(&[root.join("star*file.txt")], &dest,
+            &CompressOptions::new(CompressFormat::SevenZip), &OpControl::new(), &mut |_| {})
+            .unwrap_err();
+        assert!(err.contains("wildcard"), "{err}");
+        assert!(!dest.exists());
+        // Dash-leading source: stored under its real name.
+        let dest = root.join("dash.7z");
+        create_archive(&[root.join("-dash.txt")], &dest,
+            &CompressOptions::new(CompressFormat::SevenZip), &OpControl::new(), &mut |_| {})
+            .unwrap();
+        let entries = list_archive(&dest).unwrap();
+        assert!(entries.iter().any(|e| e.inner == "-dash.txt"), "{entries:?}");
+        let out = root.join("out");
+        extract_archive(&dest, &out).unwrap();
+        assert_eq!(fs::read(out.join("-dash.txt")).unwrap(), b"dash");
+        // Committed extraction folder gets the normal mode, not staging's 0700.
+        assert_eq!(fs::metadata(&out).unwrap().permissions().mode() & 0o777, 0o755);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn symlink_dotdot_targets_refused() {
+        // Any .. is refused, even one that lexically stays inside:
+        // chained links make lexical depth counting unsound.
+        assert!(!symlink_stays_inside("dir/link", Path::new("../hello.txt")));
+        assert!(!symlink_stays_inside("link", Path::new("sub/../hello.txt")));
+        assert!(!symlink_stays_inside("a/b/link", Path::new("../../etc")));
+        assert!(!symlink_stays_inside("link", Path::new("/etc/passwd")));
+        assert!(symlink_stays_inside("link", Path::new("dir/hello.txt")));
+        assert!(symlink_stays_inside("dir/link", Path::new("./hello.txt")));
+        // Integration: tar whose link points up one level is refused whole.
+        let root = temp_root("link-dotdot");
+        let archive = root.join("links.tar");
+        {
+            let f = fs::File::create(&archive).unwrap();
+            let mut b = tar::Builder::new(f);
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(tar::EntryType::Regular);
+            h.set_size(2); h.set_mode(0o644);
+            b.append_data(&mut h, "hello.txt", &b"hi"[..]).unwrap();
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(tar::EntryType::Symlink);
+            h.set_size(0); h.set_mode(0o777);
+            h.set_link_name("../hello.txt").unwrap();
+            b.append_data(&mut h, "dir/link", std::io::empty()).unwrap();
+            b.finish().unwrap();
+        }
+        let out = root.join("out");
+        let err = extract_archive(&archive, &out).unwrap_err();
+        assert!(err.contains("outside"), "{err}");
+        assert!(!out.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ext_raw_entries_checked_before_tool() {
+        let mk = |name: &str| crate::media2::ExtArchiveEntry {
+            name: name.to_string(), is_dir: false, size: 1, modified: None, is_link: false,
+        };
+        // Names the cleaned listing would strip/drop must refuse here.
+        assert!(check_ext_raw_entries(&[mk("ok.txt"), mk("../evil.txt")]).is_err());
+        assert!(check_ext_raw_entries(&[mk("/abs.txt")]).is_err());
+        assert!(check_ext_raw_entries(&[mk("a/../../evil")]).is_err());
+        assert!(check_ext_raw_entries(&[mk("C:/evil")]).is_err());
+        assert!(check_ext_raw_entries(&[mk("dir/"), mk("dir/ok.txt")]).is_ok());
+    }
+
+    #[test]
+    fn entry_count_cap_enforced() {
+        assert!(check_entry_count(0).is_ok());
+        assert!(check_entry_count(MAX_ARCHIVE_ENTRIES).is_ok());
+        let err = check_entry_count(MAX_ARCHIVE_ENTRIES + 1).unwrap_err();
+        assert!(err.contains("entries"), "{err}");
+        // Absurdly deep single entry paths are refused too.
+        let mut v = NameValidator::default();
+        let deep = vec!["d"; MAX_SCAN_DEPTH + 2].join("/");
+        assert!(v.add_file(&deep).is_err());
+    }
+
+    #[test]
+    fn temp_dirs_and_cache_files_are_private() {
+        let root = temp_root("private");
+        let dir = unique_temp_dir(&root, "probe").unwrap();
+        assert_eq!(fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        let src = make_source(&root);
+        let dest = root.join("e.zip");
+        create_archive(&[src], &dest, &CompressOptions::new(CompressFormat::Zip),
+            &OpControl::new(), &mut |_| {}).unwrap();
+        let tmp = extract_entry_to_temp(&dest, "mydir/hello.txt").unwrap();
+        assert_eq!(fs::metadata(&tmp).unwrap().permissions().mode() & 0o777, 0o600,
+            "cache file must be 0600");
+        assert_eq!(fs::metadata(tmp.parent().unwrap()).unwrap().permissions().mode() & 0o777,
+            0o700, "cache dir must be 0700");
+        let _ = fs::remove_dir_all(tmp.parent().unwrap());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scan_is_iterative_ordered_and_depth_capped() {
+        let root = temp_root("scan");
+        let src = make_source(&root);
+        let (entries, _, _) = scan_sources(&[src], false).unwrap();
+        let inners: Vec<&str> = entries.iter().map(|e| e.inner.as_str()).collect();
+        assert_eq!(inners, vec![
+            "mydir", "mydir/empty", "mydir/hello.txt", "mydir/link.txt",
+            "mydir/run.sh", "mydir/sub", "mydir/sub/data.bin",
+        ]);
+        // Nesting past the cap is a clear error, not a stack overflow.
+        let mut deep = root.join("deep");
+        for _ in 0..(MAX_SCAN_DEPTH + 10) { deep = deep.join("d"); }
+        fs::create_dir_all(&deep).unwrap();
+        let err = scan_sources(&[root.join("deep")], false).err().unwrap();
+        assert!(err.contains("deeper"), "{err}");
+        let _ = Command::new("rm").arg("-rf").arg(&root).status();
+    }
+
+    #[test]
+    fn scan_propagates_unreadable_folder() {
+        if unsafe { libc::geteuid() } == 0 { return; } // root ignores modes
+        let root = temp_root("scan-unreadable");
+        let src = root.join("tree");
+        fs::create_dir_all(src.join("secret")).unwrap();
+        fs::write(src.join("secret/file.txt"), b"x").unwrap();
+        fs::set_permissions(src.join("secret"), fs::Permissions::from_mode(0o000)).unwrap();
+        let result = scan_sources(&[src.clone()], false);
+        fs::set_permissions(src.join("secret"), fs::Permissions::from_mode(0o755)).unwrap();
+        let err = result.err().unwrap();
+        assert!(err.contains("could not read folder"), "{err}");
         let _ = fs::remove_dir_all(&root);
     }
 }

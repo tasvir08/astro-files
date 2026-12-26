@@ -211,6 +211,88 @@ pub fn find_duplicates(root: &Path, progress: &dyn Fn(usize)) -> Vec<DupGroup> {
     groups
 }
 
+/// Re-verify checked duplicates immediately before they are trashed.
+///
+/// [`find_duplicates`] results can sit in a dialog for minutes; a file
+/// may have been edited, replaced, or turned into a symlink since it
+/// was hashed, and trashing it on the stale scan would destroy data
+/// that is no longer a duplicate of anything. This re-checks, at trash
+/// time, that every checked path is still a regular file (not a
+/// symlink) with the group's size and SHA-256, and that at least one
+/// *unchecked* copy in the group still verifies as a keeper — so the
+/// last surviving copy of the content is never trashed, even if the
+/// user checked every copy.
+///
+/// Returns `(safe_to_trash, errors)`: only paths in the first list may
+/// be trashed; everything else is explained in `errors` and must be
+/// left alone. Checked paths that belong to no group are refused.
+///
+/// NOTE: the trash call site itself lives in main.rs (duplicate dialog),
+/// which must call this and trash only `safe_to_trash`.
+#[allow(dead_code)] // wired from main.rs; kept here so the check is testable
+pub fn reverify_before_trash(
+    groups: &[DupGroup],
+    checked: &HashSet<PathBuf>,
+) -> (Vec<PathBuf>, Vec<String>) {
+    fn still_matches(path: &Path, group: &DupGroup) -> bool {
+        match fs::symlink_metadata(path) {
+            Ok(md) if md.is_file() && md.len() == group.size => {
+                sha256_file(path).map(|h| h == group.hash).unwrap_or(false)
+            }
+            _ => false,
+        }
+    }
+    let mut safe: Vec<PathBuf> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+    let mut accounted: HashSet<&Path> = HashSet::new();
+    for group in groups {
+        let mut to_trash = Vec::new();
+        for path in &group.paths {
+            if checked.contains(path) {
+                accounted.insert(path.as_path());
+                if still_matches(path, group) {
+                    to_trash.push(path.clone());
+                } else {
+                    errors.push(format!(
+                        "{} changed since the duplicate scan; left alone",
+                        path.display()
+                    ));
+                }
+            }
+        }
+        if to_trash.is_empty() {
+            continue;
+        }
+        // Only now hash unchecked copies, stopping at the first keeper.
+        let has_keeper = group.paths.iter()
+            .filter(|p| !checked.contains(*p))
+            .any(|p| still_matches(p, group));
+        if !has_keeper {
+            errors.push(format!(
+                "refusing to trash the last verified copy of {} ({} bytes); keep at least one copy unchecked",
+                group.paths.first().map(|p| p.display().to_string()).unwrap_or_default(),
+                group.size
+            ));
+            continue;
+        }
+        for path in to_trash {
+            if !safe.contains(&path) {
+                safe.push(path);
+            }
+        }
+    }
+    for path in checked {
+        if !accounted.contains(path.as_path()) {
+            errors.push(format!(
+                "{} is not a verified duplicate; left alone",
+                path.display()
+            ));
+        }
+    }
+    safe.sort();
+    (safe, errors)
+}
+
 // ---------------------------------------------------------------------------
 // Split / join
 // ---------------------------------------------------------------------------
@@ -221,15 +303,40 @@ fn part_path(dir: &Path, name: &str, i: u64) -> PathBuf {
     dir.join(format!("{name}.part{i:03}"))
 }
 
+/// First pre-existing split output for `name` in `dir` — the manifest or
+/// any `<name>.partNNN` — if one is present. Broken symlinks count:
+/// they occupy the name.
+fn existing_split_output(dir: &Path, name: &str) -> Option<PathBuf> {
+    let manifest = dir.join(format!("{name}.parts.txt"));
+    if manifest.symlink_metadata().is_ok() {
+        return Some(manifest);
+    }
+    let prefix = format!("{name}.part");
+    let rd = fs::read_dir(dir).ok()?;
+    for entry in rd.flatten() {
+        let fname = entry.file_name();
+        let fname = fname.to_string_lossy();
+        if let Some(digits) = fname.strip_prefix(&prefix) {
+            if digits.len() >= 3 && digits.bytes().all(|b| b.is_ascii_digit()) {
+                return Some(entry.path());
+            }
+        }
+    }
+    None
+}
+
 /// Split `src` into `<name>.part001`, `<name>.part002`, … of at most
 /// `part_size` bytes each, in the same directory as `src`, plus a
 /// `<name>.parts.txt` manifest recording the original name, total size,
 /// SHA-256, part count and part size.
 ///
 /// An empty file produces a single empty `part001` so it round-trips.
-/// Existing part/manifest files of the same names are overwritten.
-/// Returns the part paths in order (the manifest is not included).
-/// On failure, any parts already created are removed again.
+/// Existing part/manifest files are never overwritten: if any
+/// `<name>.partNNN` or the manifest already sits next to `src`, the
+/// split refuses up front (move or delete the old parts first) instead
+/// of destroying them. Returns the part paths in order (the manifest
+/// is not included). On failure, any parts already created by this
+/// call are removed again; pre-existing files are never touched.
 pub fn split_file(src: &Path, part_size: u64) -> Result<Vec<PathBuf>, String> {
     use sha2::Digest as _;
     if part_size == 0 {
@@ -243,6 +350,15 @@ pub fn split_file(src: &Path, part_size: u64) -> Result<Vec<PathBuf>, String> {
         .parent()
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| PathBuf::from("."));
+    // Overwrite guard, checked before creating anything: a previous
+    // split's parts/manifest (or anything else with those names,
+    // including a broken symlink) must not be destroyed by a re-split.
+    if let Some(existing) = existing_split_output(&dir, &name) {
+        return Err(format!(
+            "{} already exists; refusing to overwrite split output (move or delete the old parts first)",
+            existing.display()
+        ));
+    }
     let file = open_regular_file(src)?;
     let mut reader = BufReader::with_capacity(BUF_SIZE, file);
 
@@ -265,20 +381,24 @@ pub fn split_file(src: &Path, part_size: u64) -> Result<Vec<PathBuf>, String> {
                 }
             }
             let path = part_path(&dir, &name, parts.len() as u64 + 1);
-            // Replace whatever sits at the part name instead of following
-            // it: a symlinked part001 must not redirect the write elsewhere.
-            match fs::symlink_metadata(&path) {
-                Ok(md) if md.is_dir() && !md.file_type().is_symlink() => {
-                    return Err(format!("{}: a folder with this part name exists", path.display()));
+            // create_new only: never remove, truncate, or follow whatever
+            // sits at the part name (a symlinked part001 must not
+            // redirect the write, and an existing part is not ours to
+            // destroy). The up-front guard normally catches this; this
+            // also closes the race where a part appears mid-split.
+            let out = match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(f) => f,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    return Err(format!(
+                        "{} already exists; refusing to overwrite split output",
+                        path.display()
+                    ));
                 }
-                Ok(_) => { let _ = fs::remove_file(&path); }
-                Err(_) => {}
-            }
-            // Record the part before writing so a mid-part failure still
-            // cleans it up.
+                Err(e) => return Err(format!("{}: {e}", path.display())),
+            };
+            // Record the part only once we created it, so cleanup on
+            // failure removes our parts and never a pre-existing file.
             parts.push(path.clone());
-            let out = fs::OpenOptions::new().write(true).create_new(true).open(&path)
-                .map_err(|e| format!("{}: {e}", path.display()))?;
             let mut writer = BufWriter::with_capacity(BUF_SIZE, out);
             let mut written: u64 = 0;
             let mut buf = [0u8; BUF_SIZE];
@@ -320,15 +440,23 @@ pub fn split_file(src: &Path, part_size: u64) -> Result<Vec<PathBuf>, String> {
         hex(&hasher.finalize()),
         parts.len()
     );
-    // Same symlink guard for the manifest name.
-    if fs::symlink_metadata(&manifest).map(|m| m.file_type().is_symlink()).unwrap_or(false) {
-        let _ = fs::remove_file(&manifest);
-    }
-    if let Err(e) = fs::write(&manifest, text) {
+    // Manifest is create-new too: never truncate or follow a symlink
+    // at the manifest name. (The up-front guard already refused if it
+    // existed; this closes the race where it appears during the split.)
+    let manifest_result = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&manifest)
+        .and_then(|mut f| f.write_all(text.as_bytes()));
+    if let Err(e) = manifest_result {
         for p in &parts {
             let _ = fs::remove_file(p);
         }
-        return Err(format!("{}: {e}", manifest.display()));
+        return Err(if e.kind() == io::ErrorKind::AlreadyExists {
+            format!("{} already exists; refusing to overwrite split output", manifest.display())
+        } else {
+            format!("{}: {e}", manifest.display())
+        });
     }
     Ok(parts)
 }
@@ -381,11 +509,12 @@ fn read_manifest(path: &Path) -> Option<Manifest> {
 /// reassembled size and SHA-256 are verified against it. Without a
 /// manifest, parts are probed sequentially until the first gap.
 ///
-/// The data is written to a temporary file first and renamed over the
-/// output only after verification, so a failed join never clobbers an
-/// existing file. Note that a *successful* join does overwrite an existing
-/// file of the original name — callers should confirm with the user first
-/// if that file might matter.
+/// The data is written to a temporary file first and renamed into
+/// place only after verification. An existing file of the original
+/// name (including a broken symlink or a directory) is never
+/// overwritten: the join refuses up front, and the final rename is
+/// no-replace, so a file appearing mid-join is safe too. Move or
+/// delete the existing file first if it is really meant to be replaced.
 pub fn join_parts(first_part: &Path) -> Result<PathBuf, String> {
     use sha2::Digest as _;
     let part_name = first_part
@@ -403,9 +532,9 @@ pub fn join_parts(first_part: &Path) -> Result<PathBuf, String> {
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| PathBuf::from("."));
     let output = dir.join(name);
-    if output.is_dir() {
+    if output.symlink_metadata().is_ok() {
         return Err(format!(
-            "{}: a directory with the original name already exists",
+            "{} already exists; refusing to overwrite it (move or delete it first)",
             output.display()
         ));
     }
@@ -512,7 +641,10 @@ pub fn join_parts(first_part: &Path) -> Result<PathBuf, String> {
                 }
             }
         }
-        fs::rename(&tmp, &output).map_err(|e| format!("{}: {e}", output.display()))?;
+        // No-replace rename: the up-front check alone would leave a
+        // race where a file created during the join gets clobbered.
+        crate::engine::rename_noreplace(&tmp, &output)
+            .map_err(|e| format!("{}: {e}", output.display()))?;
         Ok(())
     })();
 
@@ -647,17 +779,66 @@ fn overwrite_file(p: &Path) -> Result<(), String> {
 ///
 /// Hard-linked files are unlinked without overwriting (overwriting would
 /// destroy the data under the other names); their content survives until
-/// the last link goes. The filesystem root and `.`/`..` are refused.
+/// the last link goes. The filesystem root, the home directory, and
+/// `.`/`..` are refused in every spelling that canonicalises to them
+/// (`//`, `/.`, `$HOME/.`, `subdir/..`, a symlinked parent, …).
 ///
 /// If deleting a directory tree partially fails, siblings are still
 /// processed and the first error is returned.
 pub fn secure_delete(p: &Path) -> Result<(), String> {
-    // Never recursively shred the filesystem root or the current/parent
-    // directory, whatever the caller passed.
-    let s = p.as_os_str();
-    if s.is_empty() || p == Path::new("/") || p == Path::new(".") || p == Path::new("..") {
-        return Err(format!("{}: refusing to securely delete this path", p.display()));
+    secure_delete_guard(
+        p,
+        std::env::var_os("HOME").map(PathBuf::from).as_deref(),
+        &std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")),
+    )?;
+    secure_delete_inner(p)
+}
+
+/// Refuse paths whose canonical form is the filesystem root, the home
+/// directory, the current directory, or its parent — however spelled.
+/// Comparing literal strings (`p == "/"`) is bypassed by `//`, `/.`,
+/// `$HOME/sub/..`, or a path through a symlinked folder, and shredding
+/// any of those recursively is catastrophic and never intended.
+///
+/// A symlink itself is exempt: deleting it unlinks only the link, never
+/// the target, so a link *to* home may still be removed. (`link/.` is
+/// not a symlink and is refused.) Nonexistent paths pass the guard and
+/// fail later with the usual not-found error.
+fn secure_delete_guard(p: &Path, home: Option<&Path>, cwd: &Path) -> Result<(), String> {
+    let refuse = || Err(format!("{}: refusing to securely delete this path", p.display()));
+    if p.as_os_str().is_empty() {
+        return refuse();
     }
+    let md = match fs::symlink_metadata(p) {
+        Ok(md) => md,
+        Err(_) => return Ok(()), // secure_delete_inner reports not-found
+    };
+    if md.file_type().is_symlink() {
+        return Ok(());
+    }
+    let Ok(canon) = fs::canonicalize(p) else {
+        return Ok(());
+    };
+    if canon == Path::new("/") {
+        return refuse();
+    }
+    let mut protected: Vec<PathBuf> = Vec::new();
+    if let Some(home) = home.filter(|h| !h.as_os_str().is_empty()) {
+        protected.push(fs::canonicalize(home).unwrap_or_else(|_| crate::engine::resolved(home)));
+    }
+    if let Ok(c) = fs::canonicalize(cwd) {
+        if let Some(parent) = c.parent() {
+            protected.push(parent.to_path_buf());
+        }
+        protected.push(c);
+    }
+    if protected.iter().any(|dir| *dir == canon) {
+        return refuse();
+    }
+    Ok(())
+}
+
+fn secure_delete_inner(p: &Path) -> Result<(), String> {
     let md = fs::symlink_metadata(p).map_err(|e| format!("{}: {e}", p.display()))?;
     let ft = md.file_type();
     let mut rng = XorShift::seeded(md.len());
@@ -669,7 +850,12 @@ pub fn secure_delete(p: &Path) -> Result<(), String> {
                 for entry in rd {
                     match entry {
                         Ok(entry) => {
-                            if let Err(e) = secure_delete(&entry.path()) {
+                            // Children of an already-guarded directory
+                            // cannot themselves be root/home/dot (read_dir
+                            // never yields `.`/`..`, and symlinks are
+                            // unlinked, not followed), so no re-guard —
+                            // and no canonicalise per file in a big tree.
+                            if let Err(e) = secure_delete_inner(&entry.path()) {
                                 if first_err.is_none() {
                                     first_err = Some(e);
                                 }
@@ -1115,14 +1301,19 @@ mod tests {
         let td = TempDir::new("join-corrupt");
         let src = td.write("data.bin", &pattern(20_000));
         let parts = split_file(&src, 10_000).unwrap();
+        fs::remove_file(&src).unwrap();
         // Flip a byte in part002, keeping its size.
         let mut bytes = fs::read(&parts[1]).unwrap();
         bytes[0] ^= 0xFF;
         fs::write(&parts[1], &bytes).unwrap();
-        // Pre-existing output must survive the failed join untouched.
-        fs::write(&src, b"sentinel").unwrap();
         let err = join_parts(&parts[0]).unwrap_err();
         assert!(err.contains("SHA-256 mismatch"), "err: {err}");
+        assert!(!src.exists(), "failed join must not create output");
+        // A pre-existing output is refused up front and survives
+        // untouched, even before the corrupt part is examined.
+        fs::write(&src, b"sentinel").unwrap();
+        let err = join_parts(&parts[0]).unwrap_err();
+        assert!(err.contains("already exists"), "err: {err}");
         assert_eq!(fs::read(&src).unwrap(), b"sentinel");
     }
 
@@ -1268,10 +1459,12 @@ mod tests {
         let src = td.write("data.bin", b"0123456789");
         let victim = td.write("victim.txt", b"precious");
         std::os::unix::fs::symlink(&victim, td.join("data.bin.part001")).unwrap();
-        let parts = split_file(&src, 4).unwrap();
+        // Refused outright: never write through, remove, or replace a
+        // symlinked part name.
+        assert!(split_file(&src, 4).is_err());
         assert_eq!(fs::read(&victim).unwrap(), b"precious", "split must not write through a symlinked part name");
-        assert_eq!(fs::read(&parts[0]).unwrap(), b"0123");
-        assert!(!fs::symlink_metadata(&parts[0]).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read_link(td.join("data.bin.part001")).unwrap(), victim);
+        assert!(!td.join("data.bin.parts.txt").exists(), "no manifest from a refused split");
     }
     #[test]
     fn secure_delete_hardlink_keeps_other_name() {
@@ -1290,6 +1483,126 @@ mod tests {
         let list = load_recent_from(&td.0);
         assert!(!list.iter().any(|p| p == Path::new("/tmp/injected")), "newline in path must not inject entries: {list:?}");
         assert!(!list.iter().any(|p| p == Path::new("/tmp/evil")), "{list:?}");
+    }
+    #[test]
+    fn split_join_refuse_to_overwrite_existing() {
+        let td = TempDir::new("split-guard");
+        let src = td.write("data.bin", &pattern(25_000));
+        let parts = split_file(&src, 10_000).unwrap();
+        let part_bytes: Vec<Vec<u8>> = parts.iter().map(|p| fs::read(p).unwrap()).collect();
+        let manifest_bytes = fs::read(td.join("data.bin.parts.txt")).unwrap();
+        // Re-split over the old parts/manifest: refused, all intact.
+        let err = split_file(&src, 10_000).unwrap_err();
+        assert!(err.contains("already exists"), "err: {err}");
+        for (p, b) in parts.iter().zip(&part_bytes) {
+            assert_eq!(&fs::read(p).unwrap(), b, "existing part must not be overwritten");
+        }
+        assert_eq!(fs::read(td.join("data.bin.parts.txt")).unwrap(), manifest_bytes);
+        // Join while the original still exists: refused, original intact.
+        let err = join_parts(&parts[0]).unwrap_err();
+        assert!(err.contains("already exists"), "err: {err}");
+        assert_eq!(fs::read(&src).unwrap(), pattern(25_000));
+        // Broken symlink at the output name also blocks the join.
+        fs::remove_file(&src).unwrap();
+        std::os::unix::fs::symlink(td.join("nowhere"), &src).unwrap();
+        assert!(join_parts(&parts[0]).is_err());
+        assert_eq!(fs::read_link(&src).unwrap(), td.join("nowhere"));
+        // Removing it lets the join proceed normally.
+        fs::remove_file(&src).unwrap();
+        assert_eq!(fs::read(join_parts(&parts[0]).unwrap()).unwrap(), pattern(25_000));
+    }
+    #[test]
+    fn split_orphan_manifest_or_stale_part_blocks_and_survives() {
+        let td = TempDir::new("split-orphan");
+        let src = td.write("data.bin", b"0123456789");
+        // Orphan manifest (create-new must not truncate it).
+        td.write("data.bin.parts.txt", b"old manifest");
+        assert!(split_file(&src, 4).is_err());
+        assert_eq!(fs::read(td.join("data.bin.parts.txt")).unwrap(), b"old manifest");
+        assert!(!td.join("data.bin.part001").exists(), "refused split creates no parts");
+        fs::remove_file(td.join("data.bin.parts.txt")).unwrap();
+        // Stale higher part from an earlier, larger split.
+        td.write("data.bin.part007", b"stale");
+        assert!(split_file(&src, 4).is_err());
+        assert_eq!(fs::read(td.join("data.bin.part007")).unwrap(), b"stale");
+        assert!(!td.join("data.bin.part001").exists());
+    }
+    #[test]
+    fn secure_delete_guard_canonical_root_home_and_dot() {
+        let td = TempDir::new("secdel-guard");
+        let home = td.join("home");
+        fs::create_dir_all(home.join("sub")).unwrap();
+        let cwd = td.join("work");
+        fs::create_dir_all(cwd.join("inner")).unwrap();
+        let guard = |p: &Path| secure_delete_guard(p, Some(&home), &cwd);
+        // Root in every spelling.
+        for p in ["/", "//", "/.", "/..", "/tmp/.."] {
+            assert!(guard(Path::new(p)).is_err(), "{p} must be refused");
+        }
+        // Home and dot-equivalents, however spelled.
+        assert!(guard(&home).is_err());
+        assert!(guard(&home.join(".")).is_err());
+        assert!(guard(&home.join("sub/..")).is_err());
+        assert!(guard(&cwd).is_err(), "cwd itself");
+        assert!(guard(&cwd.join("inner/..")).is_err(), "cwd via ..");
+        assert!(guard(&td.0).is_err(), "parent of cwd (.. equivalent)");
+        assert!(guard(Path::new("")).is_err());
+        // Through a symlinked parent into home.
+        let link = td.join("link-home");
+        std::os::unix::fs::symlink(&home, &link).unwrap();
+        assert!(guard(&link.join(".")).is_err(), "symlinked parent resolving to home");
+        // Ordinary paths pass, including a symlink *to* home (unlinking
+        // the link never touches the target) and nonexistent paths
+        // (reported as not-found by the delete itself).
+        assert!(guard(&home.join("sub")).is_ok());
+        assert!(guard(&cwd.join("inner")).is_ok());
+        assert!(guard(&link).is_ok(), "the symlink itself may be deleted");
+        assert!(guard(&td.join("does-not-exist")).is_ok());
+        // And the public entry still refuses literal dot spellings.
+        assert!(secure_delete(Path::new("./")).is_err());
+        assert!(secure_delete(Path::new("../")).is_err());
+    }
+    #[test]
+    fn reverify_before_trash_catches_changes_and_last_copy() {
+        let td = TempDir::new("dup-reverify");
+        let content = pattern(4_000);
+        let a = td.write("a.txt", &content);
+        let b = td.write("b.txt", &content);
+        let c = td.write("c.txt", &content);
+        let groups = find_duplicates(&td.0, &|_| {});
+        assert_eq!(groups.len(), 1);
+        // Unchanged checked copy with keepers left: safe.
+        let (safe, errors) = reverify_before_trash(&groups, &HashSet::from([b.clone()]));
+        assert_eq!(safe, vec![b.clone()]);
+        assert!(errors.is_empty(), "{errors:?}");
+        // File edited after the scan (same size): no longer a duplicate.
+        fs::write(&b, vec![0xEE; 4_000]).unwrap();
+        let (safe, errors) = reverify_before_trash(&groups, &HashSet::from([b.clone()]));
+        assert!(safe.is_empty(), "changed file must not be trashed: {safe:?}");
+        assert_eq!(errors.len(), 1);
+        // Replaced by a symlink to the keeper: refused.
+        fs::remove_file(&b).unwrap();
+        std::os::unix::fs::symlink(&a, &b).unwrap();
+        let (safe, _) = reverify_before_trash(&groups, &HashSet::from([b.clone()]));
+        assert!(safe.is_empty());
+        fs::remove_file(&b).unwrap();
+        fs::write(&b, &content).unwrap();
+        // Every copy checked: refuse to trash the last verified copies.
+        let all: HashSet<PathBuf> = [a.clone(), b.clone(), c.clone()].into_iter().collect();
+        let (safe, errors) = reverify_before_trash(&groups, &all);
+        assert!(safe.is_empty(), "last copy must survive: {safe:?}");
+        assert!(errors.iter().any(|e| e.contains("last verified copy")), "{errors:?}");
+        // Keeper changed, checked copy unchanged: still refused, since
+        // no verified keeper would remain.
+        fs::write(&a, vec![0x11; 4_000]).unwrap();
+        fs::write(&c, vec![0x22; 4_000]).unwrap();
+        let (safe, errors) = reverify_before_trash(&groups, &HashSet::from([b.clone()]));
+        assert!(safe.is_empty(), "{safe:?}");
+        assert!(!errors.is_empty());
+        // Checked path in no group: refused.
+        let stray = td.write("stray.txt", b"stray");
+        let (safe, errors) = reverify_before_trash(&groups, &HashSet::from([stray]));
+        assert!(safe.is_empty() && errors.len() == 1);
     }
 
 }

@@ -62,49 +62,102 @@ pub fn bulk_rename_plan(paths: &[PathBuf], pattern: &str) -> Vec<(PathBuf, PathB
     out
 }
 
+/// Pick a free temp name next to `near` that also does not collide with
+/// any path in `reserved` (a currently-free src/dst of this plan).
+fn free_temp(near: &Path, tag: &str, i: usize, reserved: &HashSet<PathBuf>) -> PathBuf {
+    let mut n = 0u32;
+    loop {
+        let name = if n == 0 {
+            format!(".astro-rename-{tag}-{}-{i}", std::process::id())
+        } else {
+            format!(".astro-rename-{tag}-{}-{i}-{n}", std::process::id())
+        };
+        let tmp = near.with_file_name(name);
+        if tmp.symlink_metadata().is_err() && !reserved.contains(&tmp) { return tmp; }
+        n += 1;
+    }
+}
+
+/// Roll a failed bulk rename back to the original names.
+///
+/// This must itself be two-phase. Renaming straight back in plan order
+/// loses data on reverse chains: for b->c, a->b (both done) then a
+/// failure, renaming c->b first would overwrite a's file sitting at b.
+/// So first stage every file — at its dst if done, at its temp if not —
+/// under a fresh temp name, then move the staged files to their src
+/// names. Every step is rename-noreplace, so a file that appeared at an
+/// original name during the operation is never overwritten either; in
+/// that case the staged file is left in place and reported, not lost.
+/// Returns human-readable rollback problems (empty = fully restored).
+fn bulk_rename_rollback(temps: &[(PathBuf, PathBuf, PathBuf)], done: &HashSet<usize>) -> Vec<String> {
+    let reserved: HashSet<PathBuf> = temps.iter()
+        .flat_map(|(s, t, d)| [s.clone(), t.clone(), d.clone()]).collect();
+    let mut errors = Vec::new();
+    // Phase A: current location -> fresh staging temp.
+    let mut staged: Vec<(PathBuf, PathBuf)> = Vec::new(); // staging, src
+    for (i, (src, tmp, dst)) in temps.iter().enumerate() {
+        let cur = if done.contains(&i) { dst } else { tmp };
+        if cur.symlink_metadata().is_err() {
+            errors.push(format!("{} vanished during rollback; could not restore {}", cur.display(), src.display()));
+            continue;
+        }
+        let stage = free_temp(src, "rollback", i, &reserved);
+        match crate::engine::rename_noreplace(cur, &stage) {
+            Ok(()) => staged.push((stage, src.clone())),
+            Err(e) => errors.push(format!("rollback: {} left at {} ({e})", src.display(), cur.display())),
+        }
+    }
+    // Phase B: staging temp -> original src (all src names are free now,
+    // unless something new appeared there — then keep the staged file).
+    for (stage, src) in staged {
+        if let Err(e) = crate::engine::rename_noreplace(&stage, &src) {
+            errors.push(format!("rollback: {} left at {} ({e})", src.display(), stage.display()));
+        }
+    }
+    errors
+}
+
+fn with_rollback_errors(msg: String, rollback_errors: Vec<String>) -> String {
+    if rollback_errors.is_empty() { msg }
+    else { format!("{msg}; rollback incomplete: {}", rollback_errors.join("; ")) }
+}
+
 /// Two-phase rename (via temp names) so swaps/chains work. Returns pairs done.
+/// Every rename is no-replace: an existing destination is never overwritten,
+/// and a failure rolls back (also two-phase, see `bulk_rename_rollback`)
+/// without overwriting anything.
 pub fn bulk_rename_execute(plan: &[(PathBuf, PathBuf, Option<String>)]) -> Result<Vec<(PathBuf, PathBuf)>, String> {
     if plan.iter().any(|(_, _, e)| e.is_some()) { return Err("plan has collisions".into()); }
+    let reserved: HashSet<PathBuf> = plan.iter()
+        .flat_map(|(s, d, _)| [s.clone(), d.clone()]).collect();
     let mut temps: Vec<(PathBuf, PathBuf, PathBuf)> = Vec::new(); // src, tmp, dst
-    // Roll back everything already moved if any step fails, so a failed
-    // bulk rename never leaves files stranded under temp names.
-    let rollback = |temps: &[(PathBuf, PathBuf, PathBuf)], done: &[(PathBuf, PathBuf)]| {
-        for (src, tmp, dst) in temps {
-            if done.iter().any(|(s, _)| s == src) {
-                let _ = fs::rename(dst, src);
-            } else {
-                let _ = fs::rename(tmp, src);
-            }
-        }
-    };
     for (i, (src, dst, _)) in plan.iter().enumerate() {
         if src == dst { continue; }
-        // Pick a temp name that is actually free (never overwrite a leftover).
-        let mut tmp = src.with_file_name(format!(".astro-rename-{}-{i}", std::process::id()));
-        let mut n = 0;
-        while tmp.symlink_metadata().is_ok() {
-            n += 1;
-            tmp = src.with_file_name(format!(".astro-rename-{}-{i}-{n}", std::process::id()));
-        }
-        if let Err(e) = fs::rename(src, &tmp) {
-            rollback(&temps, &[]);
-            return Err(format!("{}: {e}", src.display()));
+        // Pick a temp name that is actually free and is not a plan src/dst
+        // (never overwrite a leftover, never block a destination).
+        let tmp = free_temp(src, "tmp", i, &reserved);
+        if let Err(e) = crate::engine::rename_noreplace(src, &tmp) {
+            let rb = bulk_rename_rollback(&temps, &HashSet::new());
+            return Err(with_rollback_errors(format!("{}: {e}", src.display()), rb));
         }
         temps.push((src.clone(), tmp, dst.clone()));
     }
     let src_set: HashSet<&Path> = temps.iter().map(|(src, _, _)| src.as_path()).collect();
     for (_, _, dst) in &temps {
         if dst.symlink_metadata().is_ok() && !src_set.contains(dst.as_path()) {
-            rollback(&temps, &[]);
-            return Err(format!("{} already exists; refusing to overwrite", dst.display()));
+            let rb = bulk_rename_rollback(&temps, &HashSet::new());
+            return Err(with_rollback_errors(
+                format!("{} already exists; refusing to overwrite", dst.display()), rb));
         }
     }
     let mut done: Vec<(PathBuf, PathBuf)> = Vec::new();
-    for (src, tmp, dst) in &temps {
-        if let Err(e) = fs::rename(tmp, dst) {
-            rollback(&temps, &done);
-            return Err(format!("{}: {e}", dst.display()));
+    let mut done_idx: HashSet<usize> = HashSet::new();
+    for (i, (src, tmp, dst)) in temps.iter().enumerate() {
+        if let Err(e) = crate::engine::rename_noreplace(tmp, dst) {
+            let rb = bulk_rename_rollback(&temps, &done_idx);
+            return Err(with_rollback_errors(format!("{}: {e}", dst.display()), rb));
         }
+        done_idx.insert(i);
         done.push((src.clone(), dst.clone()));
     }
     Ok(done)
@@ -144,11 +197,28 @@ pub fn git_branch(root: &Path) -> String {
     else { t.chars().take(7).collect() }
 }
 
+/// Arguments for the status call. The `-c` overrides come first and are
+/// a security boundary, not cosmetics: a repository's own config can set
+/// `core.fsmonitor` (or hooks/pager) to an arbitrary program, and merely
+/// browsing into an untrusted repo must never execute it. Command-line
+/// `-c` values override the repo config, so fsmonitor and hooks are
+/// disabled and the pager is pinned to `cat` for this invocation.
+fn git_status_args(root: &Path) -> Vec<std::ffi::OsString> {
+    let mut args: Vec<std::ffi::OsString> = vec![
+        "-C".into(), root.as_os_str().into(),
+        "-c".into(), "core.fsmonitor=false".into(),
+        "-c".into(), "core.hooksPath=/dev/null".into(),
+        "-c".into(), "core.pager=cat".into(),
+    ];
+    args.extend(["--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=normal"]
+        .iter().map(std::ffi::OsString::from));
+    args
+}
+
 pub fn git_status(root: &Path) -> GitInfo {
     let mut info = GitInfo { root: root.to_path_buf(), branch: git_branch(root), status: HashMap::new() };
     let out = Command::new("git")
-        .args(["-C"]).arg(root)
-        .args(["--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=normal"])
+        .args(git_status_args(root))
         .stderr(Stdio::null()).output();
     let Ok(out) = out else { return info };
     if !out.status.success() { return info; }
@@ -308,10 +378,35 @@ fn parse_mounts(text: &str) -> Vec<(String, PathBuf)> {
 }
 
 // ---------- Trash restore ----------
+/// The home Trash directory, honouring `XDG_DATA_HOME`
+/// (`$XDG_DATA_HOME/Trash`, else `~/.local/share/Trash`) so listing and
+/// restoring agree with `gio trash` and other desktops. Per the XDG
+/// spec a relative `XDG_DATA_HOME` is invalid and ignored.
+pub fn trash_dir() -> PathBuf {
+    trash_dir_from(std::env::var_os("XDG_DATA_HOME"), &crate::home_dir())
+}
+
+fn trash_dir_from(xdg_data_home: Option<std::ffi::OsString>, home: &Path) -> PathBuf {
+    match xdg_data_home {
+        Some(v) if !v.is_empty() && Path::new(&v).is_absolute() => PathBuf::from(v).join("Trash"),
+        _ => home.join(".local/share/Trash"),
+    }
+}
+
+/// Create the parent folder of a restore destination (it may have been
+/// deleted since the file was trashed). A bare relative name has an
+/// empty parent, which needs — and accepts — no creation.
+fn create_restore_parent(original: &Path) -> Result<(), String> {
+    match original.parent() {
+        Some(p) if !p.as_os_str().is_empty() => fs::create_dir_all(p).map_err(|e| e.to_string()),
+        _ => Ok(()),
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct TrashItem { pub name: String, pub original: PathBuf, pub trashed_path: PathBuf, pub info_path: PathBuf, pub deletion_date: String }
 pub fn trash_items() -> Vec<TrashItem> {
-    let base = crate::home_dir().join(".local/share/Trash");
+    let base = trash_dir();
     let mut out = Vec::new();
     if let Ok(rd) = fs::read_dir(base.join("info")) {
         for e in rd.flatten() {
@@ -336,7 +431,7 @@ pub fn restore_trash(item: &TrashItem) -> Result<PathBuf, String> {
     if !item.trashed_path.exists() && item.trashed_path.symlink_metadata().is_err() {
         return Err("trashed file missing".into());
     }
-    if let Some(p) = item.original.parent() { fs::create_dir_all(p).map_err(|e| e.to_string())?; }
+    create_restore_parent(&item.original)?;
     let dest = if item.original.exists() || item.original.symlink_metadata().is_ok() {
         crate::unique_dest(item.original.parent().unwrap_or(Path::new("/")), &item.original.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| item.name.clone()))
     } else { item.original.clone() };
@@ -365,7 +460,11 @@ fn restore_by_originals_from(items: &[TrashItem], originals: &[PathBuf]) -> (Vec
         match items.iter().find(|i| &i.original == orig && !used.contains(i.info_path.as_path())) {
             Some(item) => {
                 used.insert(item.info_path.as_path());
-                match crate::move_path(&item.trashed_path, orig) {
+                // The original folder may have been deleted since
+                // trashing; recreate it instead of failing the restore.
+                let moved = create_restore_parent(orig)
+                    .and_then(|()| crate::move_path(&item.trashed_path, orig));
+                match moved {
                     Ok(()) => { let _ = fs::remove_file(&item.info_path); restored.push(orig.clone()); }
                     Err(e) => errors.push(format!("{}: {e}", orig.display())),
                 }
@@ -545,6 +644,109 @@ mod tests {
         assert!(bulk_rename_execute(&plan).is_err());
         assert_eq!(fs::read(&src).unwrap(), b"data", "source rolled back");
         assert_eq!(fs::read_link(base.join("b.txt")).unwrap(), base.join("nowhere"));
+        let _ = fs::remove_dir_all(&base);
+    }
+    #[test]
+    fn bulk_rename_rollback_reverse_chain_loses_nothing() {
+        // Regression: b->c, a->b both complete, then x fails. Rolling
+        // straight back in plan order (c->b first) overwrites a's file
+        // sitting at b. Two-phase rollback must restore all three.
+        let base = std::env::temp_dir().join(format!("astro-bulk5-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base); fs::create_dir_all(&base).unwrap();
+        fs::write(base.join("a.txt"), b"A").unwrap();
+        fs::write(base.join("b.txt"), b"B").unwrap();
+        fs::write(base.join("x.txt"), b"X").unwrap();
+        let plan = vec![
+            (base.join("b.txt"), base.join("c.txt"), None),
+            (base.join("a.txt"), base.join("b.txt"), None),
+            (base.join("x.txt"), base.join("missing-dir/y.txt"), None),
+        ];
+        assert!(bulk_rename_execute(&plan).is_err());
+        assert_eq!(fs::read(base.join("a.txt")).unwrap(), b"A");
+        assert_eq!(fs::read(base.join("b.txt")).unwrap(), b"B");
+        assert_eq!(fs::read(base.join("x.txt")).unwrap(), b"X");
+        assert!(!base.join("c.txt").exists());
+        // No temp/staging leftovers.
+        let leftovers: Vec<_> = fs::read_dir(&base).unwrap().flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains("astro-rename"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+        // And a plain swap still works through the two-phase path.
+        let swap = vec![
+            (base.join("a.txt"), base.join("b.txt"), None),
+            (base.join("b.txt"), base.join("a.txt"), None),
+        ];
+        bulk_rename_execute(&swap).unwrap();
+        assert_eq!(fs::read(base.join("a.txt")).unwrap(), b"B");
+        assert_eq!(fs::read(base.join("b.txt")).unwrap(), b"A");
+        let _ = fs::remove_dir_all(&base);
+    }
+    #[test]
+    fn git_status_disables_fsmonitor_hooks_and_pager() {
+        let args: Vec<String> = git_status_args(Path::new("/repo"))
+            .iter().map(|a| a.to_string_lossy().into_owned()).collect();
+        for want in ["core.fsmonitor=false", "core.hooksPath=/dev/null", "core.pager=cat"] {
+            assert!(args.iter().any(|a| a == want), "missing {want} in {args:?}");
+        }
+        // The overrides must precede the subcommand to take effect.
+        let status_at = args.iter().position(|a| a == "status").unwrap();
+        assert!(args.iter().position(|a| a == "core.fsmonitor=false").unwrap() < status_at);
+    }
+    #[test]
+    fn git_status_never_executes_repo_fsmonitor() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let base = std::env::temp_dir().join(format!("astro-git-fsmon-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base); fs::create_dir_all(&base).unwrap();
+        let init = Command::new("git").args(["init", "-q"]).arg(&base).output();
+        if !matches!(init, Ok(o) if o.status.success()) {
+            let _ = fs::remove_dir_all(&base);
+            return; // no git on this machine: args test above still covers it
+        }
+        // Hostile repo config: fsmonitor points at a script that leaves
+        // a marker if git ever runs it.
+        let marker = base.join("PWNED");
+        let script = base.join("evil.sh");
+        fs::write(&script, format!("#!/bin/sh\ntouch {}\n", marker.display())).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(base.join("tracked.txt"), b"x").unwrap();
+        let cfg = Command::new("git").arg("-C").arg(&base)
+            .args(["config", "core.fsmonitor"]).arg(&script).output().unwrap();
+        assert!(cfg.status.success());
+        let info = git_status(&base);
+        assert!(!marker.exists(), "repo-configured fsmonitor must never execute");
+        assert!(info.status.contains_key(&base.join("tracked.txt")), "{:?}", info.status);
+        let _ = fs::remove_dir_all(&base);
+    }
+    #[test]
+    fn trash_dir_honours_xdg_data_home() {
+        let home = Path::new("/home/u");
+        assert_eq!(trash_dir_from(Some("/data/xdg".into()), home), PathBuf::from("/data/xdg/Trash"));
+        assert_eq!(trash_dir_from(None, home), PathBuf::from("/home/u/.local/share/Trash"));
+        assert_eq!(trash_dir_from(Some("".into()), home), PathBuf::from("/home/u/.local/share/Trash"));
+        // Relative XDG_DATA_HOME is invalid per spec and ignored.
+        assert_eq!(trash_dir_from(Some("relative/data".into()), home), PathBuf::from("/home/u/.local/share/Trash"));
+    }
+    #[test]
+    fn restore_recreates_missing_parent_folder() {
+        let base = std::env::temp_dir().join(format!("astro-trash-parent-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base); fs::create_dir_all(&base).unwrap();
+        let original = base.join("gone/deeper/doc.txt");
+        let trashed = base.join("doc.txt.1"); fs::write(&trashed, b"data").unwrap();
+        let info = base.join("doc.txt.1.trashinfo"); fs::write(&info, b"").unwrap();
+        let item = TrashItem { name: "doc.txt.1".into(), original: original.clone(),
+            trashed_path: trashed, info_path: info, deletion_date: String::new() };
+        let (restored, errors) = restore_by_originals_from(&[item], &[original.clone()]);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(restored, vec![original.clone()]);
+        assert_eq!(fs::read(&original).unwrap(), b"data");
+        // restore_trash (single item) recreates the parent too.
+        let original2 = base.join("also-gone/note.txt");
+        let trashed2 = base.join("note.txt.1"); fs::write(&trashed2, b"note").unwrap();
+        let info2 = base.join("note.txt.1.trashinfo"); fs::write(&info2, b"").unwrap();
+        let item2 = TrashItem { name: "note.txt.1".into(), original: original2.clone(),
+            trashed_path: trashed2, info_path: info2, deletion_date: String::new() };
+        assert_eq!(restore_trash(&item2).unwrap(), original2);
+        assert_eq!(fs::read(&original2).unwrap(), b"note");
         let _ = fs::remove_dir_all(&base);
     }
 

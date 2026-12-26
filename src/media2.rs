@@ -254,6 +254,13 @@ fn checked_max(max: u32) -> Result<u32, String> {
 /// `(width, height, rgba)` — the same shape `decode_thumbnail` in main.rs
 /// returns, ready for `egui::ColorImage::from_rgba_unmultiplied`.
 fn decode_png_fit(png: &Path, max: u32) -> Result<(usize, usize, Vec<u8>), String> {
+    // The PNG lives in a private (0700) temp dir; make the file itself
+    // 0600 too, whatever mode the rendering tool created it with.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(png, fs::Permissions::from_mode(0o600));
+    }
     // Reject absurd dimensions from the header *before* decoding allocates
     // the pixel buffer.
     let (w, h) = image::image_dimensions(png).map_err(|e| e.to_string())?;
@@ -688,11 +695,28 @@ pub enum ExtArchiveKind {
     SevenZip,
     Rar,
     Iso,
+    /// First part of a split ZIP (`name.zip.001`); only the external
+    /// tool can open it (the central directory is in the last part).
+    SplitZip,
 }
 
-/// Kind implied by a path's extension: `.7z`, `.rar`, `.iso`
-/// (case-insensitive). `None` for anything else.
+/// Kind implied by a path's extension: `.7z`, `.rar`, `.iso`, or the
+/// first part of a split archive (`.7z.001`, `.rar.001`, `.zip.001`),
+/// case-insensitive. `None` for anything else (later split parts such
+/// as `.002` are not openable on their own).
 pub fn ext_archive_kind(path: &Path) -> Option<ExtArchiveKind> {
+    let name = path.file_name()?.to_string_lossy().to_ascii_lowercase();
+    if let Some(base) = name.strip_suffix(".001") {
+        return if base.ends_with(".7z") {
+            Some(ExtArchiveKind::SevenZip)
+        } else if base.ends_with(".rar") {
+            Some(ExtArchiveKind::Rar)
+        } else if base.ends_with(".zip") {
+            Some(ExtArchiveKind::SplitZip)
+        } else {
+            None
+        };
+    }
     match ext_lower(path).as_str() {
         "7z" => Some(ExtArchiveKind::SevenZip),
         "rar" => Some(ExtArchiveKind::Rar),
@@ -701,7 +725,7 @@ pub fn ext_archive_kind(path: &Path) -> Option<ExtArchiveKind> {
     }
 }
 
-/// True for `.7z` / `.rar` / `.iso` paths.
+/// True for `.7z` / `.rar` / `.iso` / split-first-part paths.
 pub fn is_ext_archive(path: &Path) -> bool {
     ext_archive_kind(path).is_some()
 }
@@ -736,6 +760,20 @@ fn seven_zip_tool() -> Option<PathBuf> {
 
 const NO_ARCHIVE_TOOL: &str = "Install p7zip-full or libarchive-tools for 7z/RAR/ISO archives";
 
+/// Entry-count cap for external listings (matches archive.rs): millions
+/// of tiny entries exhaust memory/inodes before any byte cap trips.
+pub(crate) const MAX_EXT_ENTRIES: usize = 100_000;
+
+fn check_ext_entry_count(count: usize) -> Result<(), String> {
+    if count > MAX_EXT_ENTRIES {
+        Err(format!(
+            "archive has more than {MAX_EXT_ENTRIES} entries — refused for safety"
+        ))
+    } else {
+        Ok(())
+    }
+}
+
 /// List the entries of a `.7z` / `.rar` / `.iso` archive.
 ///
 /// Tries `7z l -slt` first, then `bsdtar -tvf` (libarchive reads all three
@@ -744,12 +782,20 @@ const NO_ARCHIVE_TOOL: &str = "Install p7zip-full or libarchive-tools for 7z/RAR
 /// matching `archive.rs`. If neither tool exists the error is exactly
 /// `"Install p7zip-full or libarchive-tools for 7z/RAR/ISO archives"`.
 pub fn list_ext_archive(path: &Path) -> Result<Vec<ExtArchiveEntry>, String> {
+    Ok(clean_entries(list_ext_archive_raw(path)?))
+}
+
+/// Raw listing: entry names exactly as the tool reported them (only
+/// `\` → `/` normalised by the parsers), *not* cleaned. Extraction
+/// paths must inspect this before handing the archive to an external
+/// extractor — the cleaned listing strips a leading `/` and drops
+/// `..` entries, hiding exactly the names that would escape.
+pub(crate) fn list_ext_archive_raw(path: &Path) -> Result<Vec<ExtArchiveEntry>, String> {
     if ext_archive_kind(path).is_none() {
-        return Err(format!("{}: not a 7z/RAR/ISO archive", path.display()));
+        return Err(format!("{}: not a 7z/RAR/ISO/split archive", path.display()));
     }
     let input = checked_input(path)?;
-    let raw = list_with_tools(&input).map_err(|e| format!("{}: {e}", path.display()))?;
-    Ok(clean_entries(raw))
+    list_with_tools(&input).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// Raw parsed listing, names exactly as the tool reported them (only
@@ -773,6 +819,7 @@ fn list_with_tools(input: &Path) -> Result<Vec<ExtArchiveEntry>, String> {
                 // An empty parse from a successful run usually means the
                 // format was not really understood — let bsdtar try.
                 if !entries.is_empty() || bsdtar.is_none() {
+                    check_ext_entry_count(entries.len())?;
                     return Ok(entries);
                 }
                 errors.push("7z listed no entries".to_string());
@@ -784,7 +831,11 @@ fn list_with_tools(input: &Path) -> Result<Vec<ExtArchiveEntry>, String> {
         let mut cmd = Command::new(tool);
         cmd.args(["-t", "-v", "-f"]).arg(input);
         match run_tool(&mut cmd, Duration::from_secs(60), true) {
-            Ok(stdout) => return Ok(parse_bsdtar_tv(&stdout)),
+            Ok(stdout) => {
+                let entries = parse_bsdtar_tv(&stdout);
+                check_ext_entry_count(entries.len())?;
+                return Ok(entries);
+            }
             Err(e) => errors.push(format!("bsdtar: {e}")),
         }
     }
@@ -809,7 +860,7 @@ fn list_with_tools(input: &Path) -> Result<Vec<ExtArchiveEntry>, String> {
 /// folder, overwriting identical files.
 pub fn extract_ext_archive(path: &Path, dest: &Path) -> Result<usize, String> {
     if ext_archive_kind(path).is_none() {
-        return Err(format!("{}: not a 7z/RAR/ISO archive", path.display()));
+        return Err(format!("{}: not a 7z/RAR/ISO/split archive", path.display()));
     }
     let input = checked_input(path)?;
     let raw_entries =
@@ -1419,6 +1470,13 @@ TAG:encoder=LAME 3.100
         assert_eq!(ext_archive_kind(Path::new("a.zip")), None);
         assert!(is_ext_archive(Path::new("a.7z")));
         assert!(!is_ext_archive(Path::new("a.tar.gz")));
+        // Split archives: first part only.
+        assert_eq!(ext_archive_kind(Path::new("a.7z.001")), Some(ExtArchiveKind::SevenZip));
+        assert_eq!(ext_archive_kind(Path::new("a.zip.001")), Some(ExtArchiveKind::SplitZip));
+        assert_eq!(ext_archive_kind(Path::new("a.rar.001")), Some(ExtArchiveKind::Rar));
+        assert_eq!(ext_archive_kind(Path::new("a.zip.002")), None);
+        assert_eq!(ext_archive_kind(Path::new("a.001")), None);
+        assert!(is_ext_archive(Path::new("backup.zip.001")));
     }
 
     #[test]
@@ -1518,4 +1576,9 @@ TAG:encoder=LAME 3.100
         assert!(epoch_from_civil(2024, 4, 31, 0, 0, 0).is_none());
     }
 
+    #[test]
+    fn ext_entry_count_cap_enforced() {
+        assert!(check_ext_entry_count(MAX_EXT_ENTRIES).is_ok());
+        assert!(check_ext_entry_count(MAX_EXT_ENTRIES + 1).is_err());
+    }
 }

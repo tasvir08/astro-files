@@ -347,15 +347,52 @@ pub fn pdf_preview_available() -> bool {
 /// has since been uninstalled.
 ///
 /// Rendering tries, in order:
-///   `pdftoppm -png -f 1 -l 1 -r 110 -singlefile <pdf> <prefix>`
+///   `pdftoppm -png -f 1 -l 1 -scale-to <cap> -singlefile <pdf> <prefix>`
 ///   `mutool draw -o <out.png> -r 110 <pdf> 1`
-/// If the rendered page is larger than `max_dim` pixels on either side it
-/// is downscaled (triangle filter, aspect kept). `max_dim == 0` means no
-/// downscale. If neither tool exists the error is exactly
+/// The render itself is capped (`-scale-to`, at most
+/// [`MAX_PDF_PREVIEW_DIM`] px per side; `max_dim == 0` means that cap),
+/// so a page with a huge MediaBox cannot produce an enormous PNG that
+/// only gets downscaled after decoding. A rendered page larger than
+/// `max_dim` (mutool path) is downscaled, and an absurdly large render
+/// is refused rather than handed to a decoder. The cache dir is private
+/// (0700) and cached PNGs are 0600. If neither tool exists the error is
+/// exactly
 /// `"Install poppler-utils for PDF previews"` so the UI can show it as-is.
 ///
 /// Blocks while the external tool runs (30 s timeout, then it is killed) —
 /// call from a background thread.
+/// Hard cap on rendered preview size per side, whatever `max_dim` asks.
+pub const MAX_PDF_PREVIEW_DIM: u32 = 4096;
+
+/// Effective `-scale-to` value: the requested size, capped; 0 = the cap.
+fn pdf_scale_to(max_dim: u32) -> u32 {
+    if max_dim == 0 {
+        MAX_PDF_PREVIEW_DIM
+    } else {
+        max_dim.min(MAX_PDF_PREVIEW_DIM)
+    }
+}
+
+#[cfg(unix)]
+fn ensure_private_dir(dir: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+        .map_err(|e| format!("cannot make {} private: {e}", dir.display()))
+}
+#[cfg(not(unix))]
+fn ensure_private_dir(dir: &Path) -> Result<(), String> {
+    fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))
+}
+
+#[cfg(unix)]
+fn make_private_file(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+}
+#[cfg(not(unix))]
+fn make_private_file(_path: &Path) {}
+
 pub fn pdf_first_page_png(pdf: &Path, max_dim: u32) -> Result<PathBuf, String> {
     let meta = fs::metadata(pdf)
         .map_err(|e| format!("{}: {e}", pdf.display()))?;
@@ -364,12 +401,15 @@ pub fn pdf_first_page_png(pdf: &Path, max_dim: u32) -> Result<PathBuf, String> {
     }
 
     let cache_dir = pdf_cache_dir();
-    fs::create_dir_all(&cache_dir)
-        .map_err(|e| format!("cannot create {}: {e}", cache_dir.display()))?;
+    if let Some(app_cache) = cache_dir.parent() {
+        ensure_private_dir(app_cache)?;
+    }
+    ensure_private_dir(&cache_dir)?;
 
     let cache_path = cache_dir.join(pdf_cache_name(pdf, &meta, max_dim));
     if let Ok(m) = fs::metadata(&cache_path) {
         if m.is_file() && m.len() > 0 {
+            make_private_file(&cache_path); // tighten pre-fix cache files
             return Ok(cache_path);
         }
     }
@@ -396,7 +436,7 @@ pub fn pdf_first_page_png(pdf: &Path, max_dim: u32) -> Result<PathBuf, String> {
 
     if let Some(tool) = &pdftoppm {
         let mut cmd = Command::new(tool);
-        cmd.args(["-png", "-f", "1", "-l", "1", "-r", "110", "-singlefile"])
+        cmd.args(["-png", "-f", "1", "-l", "1", "-scale-to", &pdf_scale_to(max_dim).to_string(), "-singlefile"])
             .arg(pdf)
             .arg(&tmp_prefix);
         match run_tool(&mut cmd) {
@@ -421,15 +461,28 @@ pub fn pdf_first_page_png(pdf: &Path, max_dim: u32) -> Result<PathBuf, String> {
         return Err(format!("{}: {}", pdf.display(), errors.join("; ")));
     }
 
-    // Downscale to max_dim if needed; if that fails for any reason, fall
-    // back to the full-size render rather than no preview at all.
-    let final_tmp = if max_dim > 0 {
-        match downscale_png(&tmp_png, max_dim) {
-            Ok(Some(scaled)) => scaled,
-            _ => tmp_png.clone(),
+    make_private_file(&tmp_png);
+    // Refuse an absurd render (huge MediaBox via the uncapped mutool
+    // path) instead of caching it for a decoder to choke on. Checked
+    // from the PNG header, before any decode.
+    match image::image_dimensions(&tmp_png) {
+        Ok((w, h)) if w <= 8192 && h <= 8192 && w as u64 * h as u64 <= 64_000_000 => {}
+        Ok((w, h)) => {
+            let _ = fs::remove_file(&tmp_png);
+            return Err(format!("{}: rendered page is unreasonably large ({w}x{h})", pdf.display()));
         }
-    } else {
-        tmp_png.clone()
+        Err(e) => {
+            let _ = fs::remove_file(&tmp_png);
+            return Err(format!("{}: {e}", pdf.display()));
+        }
+    }
+
+    // Downscale to max_dim if needed (mutool renders at fixed DPI); if
+    // that fails, fall back to the capped render rather than no preview.
+    let effective = pdf_scale_to(max_dim);
+    let final_tmp = match downscale_png(&tmp_png, effective) {
+        Ok(Some(scaled)) => scaled,
+        _ => tmp_png.clone(),
     };
 
     match fs::rename(&final_tmp, &cache_path) {
@@ -495,13 +548,28 @@ fn non_empty_file(path: &Path) -> bool {
 /// it and return that path; `Ok(None)` if it already fits.
 fn downscale_png(path: &Path, max_dim: u32) -> Result<Option<PathBuf>, String> {
     let (w, h) = image::image_dimensions(path).map_err(|e| e.to_string())?;
+    if w as u64 * h as u64 > 64_000_000 {
+        return Err("rendered page is unreasonably large".to_string());
+    }
     if w <= max_dim && h <= max_dim {
         return Ok(None);
     }
     let img = image::open(path).map_err(|e| e.to_string())?;
     let scaled = img.resize(max_dim, max_dim, FilterType::Triangle);
     let out = path.with_extension("scaled.png");
-    let mut writer = BufWriter::new(File::create(&out).map_err(|e| e.to_string())?);
+    let file = {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            OpenOptions::new().write(true).create(true).truncate(true).mode(0o600)
+                .open(&out).map_err(|e| e.to_string())?
+        }
+        #[cfg(not(unix))]
+        {
+            File::create(&out).map_err(|e| e.to_string())?
+        }
+    };
+    let mut writer = BufWriter::new(file);
     scaled
         .write_with_encoder(PngEncoder::new(&mut writer))
         .map_err(|e| e.to_string())?;
@@ -854,7 +922,7 @@ mod tests {
         fs::write(&pdf, minimal_pdf()).unwrap();
 
         if pdf_preview_available() {
-            // 200 pt at 110 dpi ≈ 306 px, so max_dim 100 must downscale.
+            // -scale-to caps the render itself at max_dim.
             let png = pdf_first_page_png(&pdf, 100).unwrap();
             assert!(png.exists());
             let bytes = fs::read(&png).unwrap();
@@ -867,6 +935,19 @@ mod tests {
             let small = pdf_first_page_png(&pdf, 50).unwrap();
             assert_ne!(small, png);
             assert_eq!(image::image_dimensions(&small).unwrap(), (50, 50));
+            // max_dim 0 is capped, not unbounded; cache is private.
+            let capped = pdf_first_page_png(&pdf, 0).unwrap();
+            let (w, h) = image::image_dimensions(&capped).unwrap();
+            assert!(w <= MAX_PDF_PREVIEW_DIM && h <= MAX_PDF_PREVIEW_DIM, "{w}x{h}");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(fs::metadata(&capped).unwrap().permissions().mode() & 0o777, 0o600);
+                assert_eq!(
+                    fs::metadata(capped.parent().unwrap()).unwrap().permissions().mode() & 0o777,
+                    0o700
+                );
+            }
         } else {
             let err = pdf_first_page_png(&pdf, 100).unwrap_err();
             assert_eq!(err, "Install poppler-utils for PDF previews");
@@ -953,4 +1034,11 @@ mod tests {
         assert_eq!(image::image_dimensions(&out).unwrap(), (2, 4), "EXIF orientation 6 must rotate the output");
     }
 
+    #[test]
+    fn pdf_scale_to_is_capped() {
+        assert_eq!(pdf_scale_to(100), 100);
+        assert_eq!(pdf_scale_to(900), 900);
+        assert_eq!(pdf_scale_to(0), MAX_PDF_PREVIEW_DIM);
+        assert_eq!(pdf_scale_to(u32::MAX), MAX_PDF_PREVIEW_DIM);
+    }
 }

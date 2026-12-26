@@ -504,7 +504,6 @@ enum Msg {
     ScanDone {
         gen: u64,
         entries: Vec<Entry>,
-        elapsed_ms: f64,
         error: Option<String>,
     },
     SearchBatch {
@@ -513,8 +512,10 @@ enum Msg {
     },
     SearchDone {
         gen: u64,
-        elapsed_ms: f64,
         truncated: bool,
+        /// Result cap that produced `truncated` (content search stops
+        /// at 10,000, plain name search at 100,000) for the message.
+        limit: usize,
     },
     OpProgress {
         label: String,
@@ -526,6 +527,9 @@ enum Msg {
         error: Option<String>,
         undo: Option<Undo>,
         refresh: bool,
+        /// Source paths of a cut-paste that fully succeeded: the cut
+        /// clipboard is stale now and must be cleared.
+        clear_cut: Option<Vec<PathBuf>>,
     },
     /// Undo/redo finished. `inverse` is pushed to the opposite stack only
     /// when the operation actually changed something; `restore` puts the
@@ -557,7 +561,7 @@ enum Msg {
         path: PathBuf,
         fingerprint: u64,
     },
-    IndexReady { count: usize, ms: f64 },
+    IndexReady,
     GitReady { cwd: PathBuf, info: Option<extras::GitInfo> },
     FolderSizes { cwd: PathBuf, sizes: HashMap<PathBuf, u64> },
     DiskUsage { rows: Vec<(PathBuf, u64, bool)> },
@@ -646,18 +650,50 @@ fn open_request_path() -> PathBuf {
     cache.join("astro-files").join("open-request")
 }
 fn instance_lock_path() -> PathBuf {
-    let user = std::env::var("USER").unwrap_or_default();
-    let user: String = user.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
-    let user = if user.is_empty() { unsafe { libc::getuid() }.to_string() } else { user };
-    PathBuf::from(format!("/tmp/astro-files-{user}.lock"))
+    // XDG_RUNTIME_DIR is per-user, mode 0700, cleared on logout: the
+    // right home for a lock. /tmp is only a fallback (and then the
+    // O_NOFOLLOW open below stops symlink games there).
+    if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR") {
+        let dir = PathBuf::from(dir);
+        if dir.is_absolute() && !dir.as_os_str().is_empty() {
+            return dir.join("astro-files.lock");
+        }
+    }
+    let uid = unsafe { libc::getuid() };
+    PathBuf::from(format!("/tmp/astro-files-{uid}.lock"))
 }
-/// Try an exclusive non-blocking flock. Some(file) = we hold it (keep
-/// the file alive for the process lifetime); None = already held.
-fn try_lock(path: &Path) -> Option<fs::File> {
+enum LockOutcome {
+    /// We hold the lock; keep the file alive for the process lifetime.
+    Acquired(fs::File),
+    /// Another live instance holds it.
+    Held,
+    /// The lock could not even be attempted (permissions, symlink,
+    /// missing dir). NOT the same as Held: there may be no instance
+    /// to hand off to, so the caller must still open a window.
+    Failed,
+}
+/// Try an exclusive non-blocking flock, refusing to follow symlinks.
+fn try_lock(path: &Path) -> LockOutcome {
+    use std::os::unix::fs::OpenOptionsExt;
     use std::os::unix::io::AsRawFd;
-    let file = fs::OpenOptions::new().create(true).write(true).open(path).ok()?;
+    let file = match fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+    {
+        Ok(f) => f,
+        Err(_) => return LockOutcome::Failed,
+    };
     let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    if rc == 0 { Some(file) } else { None }
+    if rc == 0 {
+        LockOutcome::Acquired(file)
+    } else if std::io::Error::last_os_error().raw_os_error() == Some(libc::EWOULDBLOCK) {
+        LockOutcome::Held
+    } else {
+        LockOutcome::Failed
+    }
 }
 enum Instance { Primary(Option<fs::File>), Secondary }
 /// Second launch hands its path to the running instance and exits.
@@ -666,16 +702,19 @@ fn single_instance(start: &Path) -> Instance {
         return Instance::Primary(None);
     }
     match try_lock(&instance_lock_path()) {
-        Some(file) => {
+        LockOutcome::Acquired(file) => {
             let _ = fs::remove_file(open_request_path()); // stale request
             Instance::Primary(Some(file))
         }
-        None => {
+        LockOutcome::Held => {
             let req = open_request_path();
             if let Some(parent) = req.parent() { let _ = fs::create_dir_all(parent); }
             let _ = fs::write(&req, start.display().to_string());
             Instance::Secondary
         }
+        // Locking itself failed: run standalone rather than handing
+        // off to an instance that may not exist and exiting silently.
+        LockOutcome::Failed => Instance::Primary(None),
     }
 }
 
@@ -959,67 +998,130 @@ fn percent_decode(s: &str) -> String {
 // File operations (run on worker threads from the UI; also used by tests)
 // ---------------------------------------------------------------------------
 
+/// Outcome of a trash operation: which originals actually landed in
+/// the Trash (undo covers exactly those) plus any error text.
+struct TrashOutcome {
+    trashed: Vec<PathBuf>,
+    error: Option<String>,
+}
+
 /// Move paths to Trash. Prefers `gio trash` (what Mint/Nemo use), falls
-/// back to the freedesktop Trash spec manually.
-fn trash_paths(paths: &[PathBuf]) -> Result<(), String> {
-    if paths.is_empty() {
-        return Ok(());
+/// back to the freedesktop Trash spec manually. `gio` can partially
+/// succeed (some items trashed, then an error): the fallback must only
+/// retry paths that still exist, never re-trash the ones already gone.
+fn trash_paths_report(paths: &[PathBuf]) -> TrashOutcome {
+    let mut errors: Vec<String> = Vec::new();
+    let mut existing: Vec<PathBuf> = Vec::new();
+    for p in paths {
+        if p.symlink_metadata().is_ok() {
+            existing.push(p.clone());
+        } else {
+            errors.push(format!("{}: no longer exists", p.display()));
+        }
+    }
+    if existing.is_empty() {
+        return TrashOutcome {
+            trashed: Vec::new(),
+            error: if errors.is_empty() { None } else { Some(errors.join("; ")) },
+        };
     }
     let gio_ok = Command::new("gio")
         .arg("trash")
-        .args(paths)
+        .args(&existing)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .map(|s| s.success())
+        .map(|st| st.success())
         .unwrap_or(false);
     if gio_ok {
-        return Ok(());
+        return TrashOutcome {
+            trashed: existing,
+            error: if errors.is_empty() { None } else { Some(errors.join("; ")) },
+        };
     }
-    let trash = home_dir().join(".local/share/Trash");
+    // gio failed or partially succeeded: whatever is gone was trashed
+    // by gio; only the still-existing remainder goes to the fallback.
+    let (mut trashed, remaining): (Vec<PathBuf>, Vec<PathBuf>) = existing
+        .into_iter()
+        .partition(|p| p.symlink_metadata().is_err());
+    if remaining.is_empty() {
+        // Everything actually landed despite gio's exit code.
+        return TrashOutcome {
+            trashed,
+            error: if errors.is_empty() { None } else { Some(errors.join("; ")) },
+        };
+    }
+    let trash = extras::trash_dir();
     let files_dir = trash.join("files");
     let info_dir = trash.join("info");
-    fs::create_dir_all(&files_dir).map_err(|e| e.to_string())?;
-    fs::create_dir_all(&info_dir).map_err(|e| e.to_string())?;
+    if let Err(e) = fs::create_dir_all(&files_dir).and_then(|()| fs::create_dir_all(&info_dir)) {
+        errors.push(e.to_string());
+        return TrashOutcome { trashed, error: Some(errors.join("; ")) };
+    }
     let stamp = Command::new("date")
         .arg("+%Y-%m-%dT%H:%M:%S")
         .output()
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .unwrap_or_else(|_| "1970-01-01T00:00:00".to_string());
-    for p in paths {
-        let base = p
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "file".to_string());
-        let mut dest = files_dir.join(&base);
-        let mut n = 1;
-        while dest.symlink_metadata().is_ok()
-            || info_dir
-                .join(format!(
-                    "{}.trashinfo",
-                    dest.file_name().unwrap().to_string_lossy()
-                ))
-                .symlink_metadata()
-                .is_ok()
-        {
-            dest = files_dir.join(format!("{base}.{n}"));
-            n += 1;
+    for p in &remaining {
+        match manual_trash_one(p, &files_dir, &info_dir, &stamp) {
+            Ok(()) => trashed.push(p.clone()),
+            Err(e) => errors.push(e),
         }
-        let info = format!(
-            "[Trash Info]\nPath={}\nDeletionDate={}\n",
-            percent_encode_path(&p.canonicalize().unwrap_or_else(|_| p.clone())),
-            stamp
-        );
-        let info_name = format!(
-            "{}.trashinfo",
-            dest.file_name()
-                .unwrap_or(OsStr::new("file"))
-                .to_string_lossy()
-        );
-        fs::write(info_dir.join(info_name), info).map_err(|e| e.to_string())?;
-        move_path(p, &dest)?;
+    }
+    TrashOutcome {
+        trashed,
+        error: if errors.is_empty() { None } else { Some(errors.join("; ")) },
+    }
+}
+
+/// Freedesktop-spec trash for one path. The .trashinfo is written
+/// first (so a crash never leaves an orphan file), but removed again
+/// if the move fails (so a failed item leaves no orphan info either).
+/// Path= is the absolute lexical path: a symlink stays a symlink.
+fn manual_trash_one(p: &Path, files_dir: &Path, info_dir: &Path, stamp: &str) -> Result<(), String> {
+    let base = p
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".to_string());
+    let mut dest = files_dir.join(&base);
+    let mut n = 1;
+    while dest.symlink_metadata().is_ok()
+        || info_dir
+            .join(format!(
+                "{}.trashinfo",
+                dest.file_name().unwrap().to_string_lossy()
+            ))
+            .symlink_metadata()
+            .is_ok()
+    {
+        dest = files_dir.join(format!("{base}.{n}"));
+        n += 1;
+    }
+    let info = format!(
+        "[Trash Info]\nPath={}\nDeletionDate={}\n",
+        percent_encode_path(&absolute_lexical(p)),
+        stamp
+    );
+    let info_path = info_dir.join(format!(
+        "{}.trashinfo",
+        dest.file_name()
+            .unwrap_or(OsStr::new("file"))
+            .to_string_lossy()
+    ));
+    fs::write(&info_path, info).map_err(|e| e.to_string())?;
+    if let Err(e) = move_path(p, &dest) {
+        let _ = fs::remove_file(&info_path);
+        return Err(e);
     }
     Ok(())
+}
+
+fn trash_paths(paths: &[PathBuf]) -> Result<(), String> {
+    match trash_paths_report(paths).error {
+        None => Ok(()),
+        Some(e) => Err(e),
+    }
 }
 
 fn total_size(path: &Path) -> u64 {
@@ -1631,12 +1733,6 @@ fn friendly_error(e: &std::io::Error) -> String {
     }
 }
 
-fn truncate_left(s: &str, max_chars: usize) -> String {
-    let n = s.chars().count();
-    if n <= max_chars { return s.to_string(); }
-    let tail: String = s.chars().skip(n - max_chars + 1).collect();
-    format!("…{tail}")
-}
 fn truncate_to(s: &str, max_chars: usize) -> String {
     if s.chars().count() <= max_chars {
         s.to_string()
@@ -1646,6 +1742,229 @@ fn truncate_to(s: &str, max_chars: usize) -> String {
         let mut out: String = s.chars().take(max_chars - 1).collect();
         out.push('…');
         out
+    }
+}
+
+/// "1 item" / "2 items" — never "1 items".
+fn item_count_label(n: usize) -> String {
+    if n == 1 { "1 item".to_string() } else { format!("{n} items") }
+}
+
+/// 10000 -> "10,000" for user-facing limits.
+fn format_count(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push(','); }
+        out.push(c);
+    }
+    out
+}
+
+/// Push with a hard cap, dropping the oldest entry. Returns the depth
+/// AFTER the cap is applied (what a toast's Undo button must match).
+fn capped_push<T>(stack: &mut Vec<T>, item: T, cap: usize) -> usize {
+    stack.push(item);
+    while stack.len() > cap && !stack.is_empty() {
+        stack.remove(0);
+    }
+    stack.len()
+}
+
+/// Validate a rename/new name WITHOUT trimming: leading/trailing spaces
+/// are part of the name the user typed. Only a truly empty (or
+/// whitespace-only) name, a path separator, NUL, "." or ".." is invalid.
+fn validate_new_name(name: &str) -> Result<&str, &'static str> {
+    if name.trim().is_empty() {
+        Err("Name cannot be empty")
+    } else if name.contains('/') || name.contains('\0') {
+        Err("Name cannot contain /")
+    } else if name == "." || name == ".." {
+        Err("Name cannot be . or ..")
+    } else {
+        Ok(name)
+    }
+}
+
+/// Redact the password in any `scheme://user:pass@host` URI inside `s`
+/// (toasts and error text must never echo credentials).
+fn redact_uri_password(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(pos) = rest.find("://") {
+        let auth_start = pos + 3;
+        let tail = &rest[auth_start..];
+        let auth_end = tail.find(|c| c == '/' || c == '?' || c == '#' || c == ' ' || c == '\t')
+            .unwrap_or(tail.len());
+        let authority = &tail[..auth_end];
+        match (authority.find(':'), authority.rfind('@')) {
+            (Some(colon), Some(at)) if colon < at => {
+                out.push_str(&rest[..auth_start + colon + 1]);
+                out.push_str("\u{2022}\u{2022}\u{2022}");
+                rest = &tail[at..];
+            }
+            _ => {
+                out.push_str(&rest[..auth_start]);
+                rest = tail;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Absolute path WITHOUT resolving symlinks (canonicalize would turn a
+/// trashed symlink's Path= into its target, so restore would recreate
+/// the wrong thing). Relative paths are anchored at the cwd; "." and
+/// ".." are folded lexically, the final component is kept as-is.
+fn absolute_lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")).join(path)
+    };
+    let mut out = PathBuf::new();
+    for comp in joined.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => { out.pop(); }
+            c => out.push(c.as_os_str()),
+        }
+    }
+    if out.as_os_str().is_empty() { PathBuf::from("/") } else { out }
+}
+
+/// `.../Trash/files/<name>` -> `.../Trash/info/<name>.trashinfo`.
+fn trash_info_for(path: &Path) -> Option<PathBuf> {
+    let parent = path.parent()?;
+    if parent.file_name()? != "files" { return None; }
+    let trash = parent.parent()?;
+    if trash.file_name()? != "Trash" { return None; }
+    let name = path.file_name()?.to_string_lossy();
+    Some(trash.join("info").join(format!("{name}.trashinfo")))
+}
+
+/// Which crumbs to show so the LAST crumb is never clipped: drop middle
+/// crumbs behind one "…" first; ellipsize the last crumb only when it
+/// alone is wider than the bar. `widths` are full button widths,
+/// `sep` the separator+spacing width between crumbs.
+#[derive(Debug, PartialEq)]
+struct CrumbPlan {
+    /// Indices into the crumb list to render, in order.
+    indices: Vec<usize>,
+    /// Render a "…" between indices[0] and indices[1].
+    ellipsis: bool,
+    /// Max button width for the last crumb (ellipsize it to fit).
+    last_max_w: Option<f32>,
+}
+fn plan_breadcrumbs(widths: &[f32], avail: f32, sep: f32, ellipsis_w: f32) -> CrumbPlan {
+    let n = widths.len();
+    if n == 0 {
+        return CrumbPlan { indices: Vec::new(), ellipsis: false, last_max_w: None };
+    }
+    let total: f32 = widths.iter().sum::<f32>() + sep * (n - 1) as f32;
+    if total <= avail {
+        return CrumbPlan { indices: (0..n).collect(), ellipsis: false, last_max_w: None };
+    }
+    let last = n - 1;
+    if widths[last] > avail {
+        // Last alone too wide: it is the only crumb, ellipsized.
+        return CrumbPlan { indices: vec![last], ellipsis: false, last_max_w: Some(avail.max(0.0)) };
+    }
+    if n == 1 {
+        return CrumbPlan { indices: vec![0], ellipsis: false, last_max_w: None };
+    }
+    // Keep first + "…" + as many trailing crumbs as fit.
+    let mut suffix: Vec<usize> = vec![last];
+    let mut used = widths[0] + sep + ellipsis_w + sep + widths[last];
+    if used <= avail {
+        let mut i = last;
+        while i > 1 {
+            let cand = i - 1;
+            if used + sep + widths[cand] > avail { break; }
+            used += sep + widths[cand];
+            suffix.insert(0, cand);
+            i = cand;
+        }
+        let mut indices = vec![0];
+        indices.extend(suffix);
+        return CrumbPlan { indices, ellipsis: true, last_max_w: None };
+    }
+    // First crumb does not fit alongside: "…" + last, or last alone.
+    if ellipsis_w + sep + widths[last] <= avail {
+        CrumbPlan { indices: vec![last], ellipsis: true, last_max_w: None }
+    } else {
+        CrumbPlan { indices: vec![last], ellipsis: false, last_max_w: None }
+    }
+}
+
+/// Ellipsize `label` until `measure` says it fits `max_w`.
+fn ellipsize_to_width(label: &str, max_w: f32, measure: impl Fn(&str) -> f32) -> String {
+    if measure(label) <= max_w { return label.to_string(); }
+    let mut chars: Vec<char> = label.chars().collect();
+    while chars.len() > 1 {
+        chars.pop();
+        let cand: String = chars.iter().collect::<String>() + "…";
+        if measure(&cand) <= max_w { return cand; }
+    }
+    "…".to_string()
+}
+
+/// Shared list-view column offsets (relative to the row/header left
+/// edge) so header labels sit exactly over row values.
+#[derive(Debug, PartialEq)]
+struct ListColumns {
+    name_x: f32,
+    size_right: f32,
+    modified_x: f32,
+    type_x: f32,
+}
+fn list_columns(name_w: f32, size_w: f32, mod_w: f32, badge_size: f32) -> ListColumns {
+    ListColumns {
+        name_x: 8.0 + badge_size + 10.0,
+        size_right: name_w + size_w - 10.0,
+        modified_x: name_w + size_w + 12.0,
+        type_x: name_w + size_w + mod_w + 12.0,
+    }
+}
+
+/// Row hover fill: deliberately fainter than the selection fill in both
+/// themes (hover is a hint, selection is the state).
+fn row_hover_color(pal: &Pal, t: f32) -> egui::Color32 {
+    lerp_color(pal.bg, pal.hover, t.clamp(0.0, 1.0) * 0.55)
+}
+
+/// Preview CONTENT box inner width: the frame has 10px margins on both
+/// sides, so the content must be 20px narrower than the pane.
+fn preview_content_width(avail: f32) -> f32 {
+    (avail - 20.0).max(0.0)
+}
+
+/// Paths a drop should actually move/copy. A same-folder MOVE is a
+/// no-op, but a same-folder Ctrl-drag COPY is real (paste makes a
+/// "name (copy)"), so only filter same-dir paths for moves.
+fn drop_paths_filter(paths: Vec<PathBuf>, dest_dir: &Path, copy: bool) -> Vec<PathBuf> {
+    paths.into_iter()
+        .filter(|p| copy || p.parent() != Some(dest_dir))
+        .filter(|p| !dest_dir.starts_with(p))
+        .collect()
+}
+
+/// `name:foo` with no other filters is a plain name search: strip the
+/// prefix and route it like typing `foo` (home index / recursive name
+/// search) instead of searching for the literal text "name:foo".
+/// Returns None when the query belongs to the content/filter engine.
+fn stripped_name_query(parsed: &content_search::ParsedQuery) -> Option<String> {
+    if parsed.name_terms.is_empty() || parsed.has_filters() || !parsed.content_terms.is_empty() {
+        return None;
+    }
+    let terms: Vec<&str> = parsed.terms.iter().chain(parsed.name_terms.iter())
+        .map(|s| s.as_str()).collect();
+    if terms.len() == 1 {
+        Some(terms[0].to_lowercase())
+    } else {
+        None // several AND-ed terms: content engine handles them
     }
 }
 
@@ -1831,6 +2150,9 @@ struct PreviewState {
     text: Option<String>,
     tex: Option<egui::TextureHandle>,
     requested: bool,
+    /// Folder item count, computed once when the preview is built —
+    /// never a read_dir per frame. None = not a folder / unreadable.
+    folder_count: Option<usize>,
 }
 
 #[derive(Clone)]
@@ -1969,7 +2291,6 @@ struct App {
     dialog: Dialog,
     status: String,
     toasts: Vec<Toast>,
-    scan_ms: f64,
     loading: bool,
     loading_since: Option<Instant>,
     op_label: Option<String>,
@@ -1983,7 +2304,6 @@ struct App {
     focus_filter: bool,
     places: Vec<(String, &'static str, PathBuf)>,
     disk: Option<(u64, u64)>,
-    hovered_key: Option<PathBuf>,
     scroll_target: Option<usize>,
     type_buffer: String,
     type_buffer_at: Instant,
@@ -1992,6 +2312,10 @@ struct App {
     thumb_active: usize,
     preview: Option<PreviewState>,
     preview_anim: f32,
+    /// Esc closed the drawer for this selection (session-only; the
+    /// persisted preview setting stays on). Selecting something else
+    /// or toggling preview reopens it.
+    preview_dismissed: Option<PathBuf>,
     watch_fingerprint: Option<u64>,
     watch_last_check: Instant,
     watch_pending: bool,
@@ -2006,7 +2330,6 @@ struct App {
     op_title: String,
     op_started: Option<Instant>,
     index: search_index::SharedIndex,
-    index_count: usize,
     search_global: bool,
     filter_changed_at: Option<Instant>,
     last_filter: String,
@@ -2047,7 +2370,7 @@ impl App {
             ("Desktop".to_string(), "🖥", home.join("Desktop")),
             ("Documents".to_string(), "📄", home.join("Documents")),
             ("Downloads".to_string(), "⬇", home.join("Downloads")),
-            ("Trash".to_string(), "🗑", home.join(".local/share/Trash/files")),
+            ("Trash".to_string(), "🗑", extras::trash_dir().join("files")),
             ("Pictures".to_string(), "🖼", home.join("Pictures")),
             ("Music".to_string(), "🎵", home.join("Music")),
             ("Videos".to_string(), "🎬", home.join("Videos")),
@@ -2092,7 +2415,6 @@ impl App {
             dialog: Dialog::None,
             status: String::new(),
             toasts: Vec::new(),
-            scan_ms: 0.0,
             loading: false,
             loading_since: None,
             op_label: None,
@@ -2106,7 +2428,6 @@ impl App {
             focus_filter: false,
             places,
             disk: None,
-            hovered_key: None,
             scroll_target: None,
             type_buffer: String::new(),
             type_buffer_at: Instant::now(),
@@ -2115,6 +2436,7 @@ impl App {
             thumb_active: 0,
             preview: None,
             preview_anim: 0.0,
+            preview_dismissed: None,
             watch_fingerprint: None,
             watch_last_check: Instant::now(),
             watch_pending: false,
@@ -2129,7 +2451,6 @@ impl App {
             op_title: String::new(),
             op_started: None,
             index: search_index::shared(),
-            index_count: 0,
             search_global: false,
             filter_changed_at: None,
             last_filter: String::new(),
@@ -2164,8 +2485,8 @@ impl App {
         {
             let tx = app.tx.clone();
             let shared = app.index.clone();
-            search_index::start_indexer(shared, move |count, ms| {
-                let _ = tx.send(Msg::IndexReady { count, ms });
+            search_index::start_indexer(shared, move |_count, _ms| {
+                let _ = tx.send(Msg::IndexReady);
             });
         }
         if !view_forced {
@@ -2212,8 +2533,11 @@ impl App {
     fn toast(&mut self, text: impl Into<String>, kind: ToastKind) {
         self.toast_undoable(text, kind, false);
     }
+    /// `undoable` means the Undo entry is ALREADY on the stack: the
+    /// toast records the depth after the 20-entry cap, so its Undo
+    /// button still matches when the cap dropped the oldest entry.
     fn toast_undoable(&mut self, text: impl Into<String>, kind: ToastKind, undoable: bool) {
-        let undo_depth = if undoable { self.undo_stack.len() + 1 } else { 0 };
+        let undo_depth = if undoable { self.undo_stack.len() } else { 0 };
         self.toasts.push(Toast {
             text: text.into(),
             kind,
@@ -2224,6 +2548,10 @@ impl App {
         if self.toasts.len() > 4 {
             self.toasts.remove(0);
         }
+    }
+
+    fn push_undo(&mut self, undo: Undo) {
+        capped_push(&mut self.undo_stack, undo, 20);
     }
 
     fn next_gen(&self) -> u64 {
@@ -2268,7 +2596,6 @@ impl App {
         let tx = self.tx.clone();
         let offset = self.offset_secs;
         std::thread::spawn(move || {
-            let t0 = Instant::now();
             let (entries, error) = match scan_dir(&path, offset) {
                 Ok(e) => (e, None),
                 Err(e) => (Vec::new(), Some(e)),
@@ -2276,14 +2603,13 @@ impl App {
             let _ = tx.send(Msg::ScanDone {
                 gen,
                 entries,
-                elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
                 error,
             });
         });
     }
 
     fn start_search(&mut self) {
-        let query = self.filter_text.trim().to_lowercase();
+        let mut query = self.filter_text.trim().to_lowercase();
         if query.is_empty() {
             return;
         }
@@ -2294,7 +2620,17 @@ impl App {
             if !parsed.invalid_filters.is_empty() {
                 self.status = format!("Ignored invalid filter: {}", parsed.invalid_filters.join(", "));
             }
-            if parsed.has_filters() || !parsed.content_terms.is_empty() {
+            // name:foo alone is a plain name search with the prefix
+            // stripped; name: combined with filters/content (or
+            // several AND-ed terms) goes to the content engine.
+            let stripped = stripped_name_query(&parsed);
+            if let Some(q) = &stripped {
+                query = q.clone();
+            }
+            if parsed.has_filters()
+                || !parsed.content_terms.is_empty()
+                || (!parsed.name_terms.is_empty() && stripped.is_none())
+            {
                 let gen = self.next_gen();
                 self.loading = true;
                 self.loading_since = Some(Instant::now());
@@ -2309,7 +2645,6 @@ impl App {
                 let gen_counter = self.gen.clone();
                 let offset = self.offset_secs;
                 std::thread::spawn(move || {
-                    let t0 = Instant::now();
                     // Esc / new search bumps gen: watcher flips cancel so
                     // the walk stops even when nothing matches.
                     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -2336,7 +2671,9 @@ impl App {
                         total < 100_000
                     });
                     if !batch.is_empty() { let _ = tx.send(Msg::SearchBatch { gen, entries: batch }); }
-                    let _ = tx.send(Msg::SearchDone { gen, elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0, truncated: outcome.truncated });
+                    // Content search caps at 10,000 (SearchOptions
+                    // default), not the name search's 100,000.
+                    let _ = tx.send(Msg::SearchDone { gen, truncated: outcome.truncated, limit: 10_000 });
                 });
                 return;
             }
@@ -2345,7 +2682,6 @@ impl App {
         let idx_opt = self.index.read().ok().and_then(|g| g.clone());
         if let Some(idx) = idx_opt {
             if !idx.is_empty() {
-                let t0 = Instant::now();
                 let hits = search_index::query(&idx, &query, 200);
                 let offset = self.offset_secs;
                 self.entries = hits.iter().filter_map(|&i| entry_for_path(Path::new(&idx.paths[i]), offset)).collect();
@@ -2354,7 +2690,6 @@ impl App {
                 self.search_global = true;
                 self.loading = false;
                 self.loading_since = None;
-                self.scan_ms = t0.elapsed().as_secs_f64() * 1000.0;
                 self.status = if self.entries.len() >= 200 {
                     format!("First 200 results in Home for \u{201c}{query}\u{201d} — keep typing to narrow")
                 } else {
@@ -2380,7 +2715,6 @@ impl App {
         let gen_counter = self.gen.clone();
         let offset = self.offset_secs;
         std::thread::spawn(move || {
-            let t0 = Instant::now();
             let mut stack: Vec<PathBuf> = vec![root];
             let mut batch: Vec<Entry> = Vec::with_capacity(256);
             let mut total = 0usize;
@@ -2428,8 +2762,8 @@ impl App {
             }
             let _ = tx.send(Msg::SearchDone {
                 gen,
-                elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
                 truncated,
+                limit: 100_000,
             });
         });
     }
@@ -2442,11 +2776,9 @@ impl App {
                 Msg::ScanDone {
                     gen,
                     entries,
-                    elapsed_ms,
                     error,
                 } if gen == cur => {
                     self.entries = entries;
-                    self.scan_ms = elapsed_ms;
                     self.loading = false;
                     self.loading_since = None;
                     if let Some(e) = error {
@@ -2496,21 +2828,20 @@ impl App {
                 }
                 Msg::SearchDone {
                     gen,
-                    elapsed_ms,
                     truncated,
+                    limit,
                 } if gen == cur => {
                     self.loading = false;
                     self.loading_since = None;
-                    self.scan_ms = elapsed_ms;
                     self.status = if truncated {
                         format!(
-                            "Search stopped at 100,000 results ({elapsed_ms:.0} ms). Narrow the query."
+                            "Search stopped at {} results. Narrow the query.",
+                            format_count(limit)
                         )
+                    } else if self.entries.len() == 1 {
+                        "Search finished: 1 result.".to_string()
                     } else {
-                        format!(
-                            "Search finished: {} results in {elapsed_ms:.0} ms.",
-                            self.entries.len()
-                        )
+                        format!("Search finished: {} results.", self.entries.len())
                     };
                     self.resort_and_refilter();
                 }
@@ -2524,6 +2855,7 @@ impl App {
                     error,
                     undo,
                     refresh,
+                    clear_cut,
                 } => {
                     self.op_label = None;
                     self.op_frac = None;
@@ -2559,15 +2891,35 @@ impl App {
                         };
                         continue;
                     }
-                    match error {
-                        None => self.toast_undoable(label, ToastKind::Ok, undo.is_some()),
-                        Some(e) => self.toast(format!("{label}: {e}"), ToastKind::Error),
-                    }
+                    // Push first (cap applied), then toast, so the
+                    // toast's undo depth is the post-cap depth. A
+                    // partial failure still gets its Undo button for
+                    // the subset that succeeded.
+                    let undoable = undo.is_some();
                     if let Some(u) = undo {
                         self.redo_stack.clear();
-                        self.undo_stack.push(u);
-                        if self.undo_stack.len() > 20 {
-                            self.undo_stack.remove(0);
+                        self.push_undo(u);
+                    }
+                    match error {
+                        None => self.toast_undoable(label, ToastKind::Ok, undoable),
+                        Some(e) => self.toast_undoable(
+                            format!("{label}: {e}"),
+                            ToastKind::Error,
+                            undoable,
+                        ),
+                    }
+                    if let Some(moved) = clear_cut {
+                        // Successful cut-paste: the cut clipboard now
+                        // points at paths that no longer exist there.
+                        // Clear it, unless the user already copied/cut
+                        // something else in this app meanwhile.
+                        match &self.clipboard {
+                            Some((paths, true)) if *paths == moved => {
+                                self.clipboard = None;
+                                ctx.copy_text(String::new());
+                            }
+                            None => ctx.copy_text(String::new()),
+                            _ => {}
                         }
                     }
                     if refresh {
@@ -2585,11 +2937,10 @@ impl App {
                     // entry goes back so it can be retried.
                     if let Some(inv) = inverse {
                         let stack = if redo { &mut self.undo_stack } else { &mut self.redo_stack };
-                        stack.push(inv);
-                        if stack.len() > 20 { stack.remove(0); }
+                        capped_push(stack, inv, 20);
                     } else if let Some(orig) = restore {
                         let stack = if redo { &mut self.redo_stack } else { &mut self.undo_stack };
-                        stack.push(orig);
+                        capped_push(stack, orig, 20);
                     }
                     self.start_scan();
                     if self.dual { self.scan_pane2(); }
@@ -2675,11 +3026,9 @@ impl App {
                         }
                     }
                 }
-                Msg::IndexReady { count, ms } => {
-                    self.index_count = count;
-                    if ms > 0.0 && self.status.is_empty() {
-                        self.status = format!("Search index ready: {count} files ({ms:.0} ms)");
-                    }
+                Msg::IndexReady => {
+                    // No status text: index count/timing is dev
+                    // detail, not something to announce.
                 }
                 Msg::GitReady { cwd, info } => {
                     if cwd == real_dir_of(&self.cwd) { self.git = info; }
@@ -2857,6 +3206,7 @@ impl App {
     }
 
     fn clear_selection(&mut self) {
+        self.preview_dismissed = None;
         self.rubber = None;
         self.rubber_band = None;
         self.selected.clear();
@@ -3013,6 +3363,7 @@ impl App {
         if self.tabs.len() <= 1 || idx >= self.tabs.len() {
             return;
         }
+        self.sync_tab();
         let removed = self.tabs.remove(idx);
         self.closed_tabs.push(removed.cwd);
         if self.closed_tabs.len() > 20 { self.closed_tabs.remove(0); }
@@ -3021,9 +3372,14 @@ impl App {
             let tab = self.tabs[self.active_tab].clone();
             self.back = tab.back;
             self.forward = tab.forward;
-            self.navigate_no_history(tab.cwd);
-        } else if idx < self.active_tab {
-            self.active_tab -= 1;
+            self.navigate_no_history(tab.cwd); // saves the session
+        } else {
+            if idx < self.active_tab {
+                self.active_tab -= 1;
+            }
+            // Closing an inactive tab navigates nowhere, so nothing
+            // else would persist the shorter tab list.
+            self.save_session_now();
         }
     }
 
@@ -3059,7 +3415,7 @@ impl App {
                             Ok(tmp) => { open_with_default(&tmp); format!("Opening {name} (extracted to cache) …") }
                             Err(err) => format!("Cannot open {name}: {err}"),
                         };
-                        let _ = tx.send(Msg::OpDone { label: msg, error: None, undo: None, refresh: false });
+                        let _ = tx.send(Msg::OpDone { label: msg, error: None, undo: None, refresh: false, clear_cut: None });
                     });
                 }
             } else if e.is_dir {
@@ -3106,12 +3462,14 @@ impl App {
     /// 3=keep both (auto-rename). Copy/move runs on the parallel engine
     /// with speed/ETA progress and pause/cancel.
     fn do_paste(&mut self, dest_dir: PathBuf, mode: u8) {
-        self.do_paste_explicit(dest_dir, mode, None);
+        self.do_paste_explicit(dest_dir, mode, None, true);
     }
 
     /// explicit: dropped/conflict-retry paths must paste exactly those
     /// files — never whatever the system clipboard happens to hold.
-    fn do_paste_explicit(&mut self, dest_dir: PathBuf, mode: u8, explicit: Option<(Vec<PathBuf>, bool)>) {
+    /// `from_clipboard`: a successful cut clears the cut clipboard;
+    /// a drag-drop move or pane transfer must not touch it.
+    fn do_paste_explicit(&mut self, dest_dir: PathBuf, mode: u8, explicit: Option<(Vec<PathBuf>, bool)>, from_clipboard: bool) {
         if self.op_ctl.is_some() {
             self.toast("Wait for the current copy to finish", ToastKind::Info);
             return;
@@ -3139,7 +3497,7 @@ impl App {
                 None => match internal {
                     Some(v) => v,
                     None => {
-                        let _ = tx.send(Msg::OpDone { label: "Nothing to paste".to_string(), error: None, undo: None, refresh: false });
+                        let _ = tx.send(Msg::OpDone { label: "Nothing to paste".to_string(), error: None, undo: None, refresh: false, clear_cut: None });
                         return;
                     }
                 },
@@ -3148,7 +3506,7 @@ impl App {
             // Archive-internal paths cannot be pasted directly.
             let paths: Vec<PathBuf> = paths.into_iter().filter(|p| parse_archive_loc(p).is_none()).collect();
             if paths.is_empty() {
-                let _ = tx.send(Msg::OpDone { label: "Nothing to paste (archive entries are read-only)".to_string(), error: None, undo: None, refresh: false });
+                let _ = tx.send(Msg::OpDone { label: "Nothing to paste (archive entries are read-only)".to_string(), error: None, undo: None, refresh: false, clear_cut: None });
                 return;
             }
             if mode == 0 {
@@ -3160,7 +3518,7 @@ impl App {
                     let _ = tx.send(Msg::OpDone {
                         label: format!("__overwrite__{}", conflicts.join("\n")),
                         error: Some(format!("{}|{}", if cut { "cut" } else { "copy" }, paths.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("\n"))),
-                        undo: None, refresh: false,
+                        undo: None, refresh: false, clear_cut: None,
                     });
                     return;
                 }
@@ -3213,7 +3571,7 @@ impl App {
                 let _ = tx.send(Msg::OpDone {
                     label: if skipped > 0 { format!("Skipped {skipped} existing item(s)") } else { "Nothing to paste".to_string() },
                     error: if errors.is_empty() { None } else { Some(errors.join("; ")) },
-                    undo: None, refresh: true,
+                    undo: None, refresh: true, clear_cut: None,
                 });
                 return;
             }
@@ -3272,6 +3630,14 @@ impl App {
                     Some(Undo::Created { paths: ok_pairs.iter().map(|(_, d)| d.clone()).collect() })
                 },
                 refresh: true,
+                // Fully successful cut-paste: clipboard sources are
+                // gone from their old place; clear the stale cut.
+                // Partial failure keeps it so the rest can be retried.
+                clear_cut: if from_clipboard && cut && !cancelled && errors.is_empty() && done > 0 {
+                    Some(paths.clone())
+                } else {
+                    None
+                },
             });
             // Progress box is gone now. Optional hash verify runs
             // detached and only toasts if something mismatches.
@@ -3293,16 +3659,14 @@ impl App {
 
     /// Move/copy explicit paths into dest_dir (drag-and-drop).
     fn do_drop(&mut self, paths: Vec<PathBuf>, dest_dir: PathBuf, copy: bool) {
-        let paths: Vec<PathBuf> = paths
-            .into_iter()
-            .filter(|p| p.parent() != Some(dest_dir.as_path()))
-            .filter(|p| !dest_dir.starts_with(p))
-            .collect();
+        // Same-folder move is a no-op; same-folder Ctrl-drag copy is
+        // allowed and pastes as "name (copy)".
+        let paths = drop_paths_filter(paths, &dest_dir, copy);
         if paths.is_empty() {
             return;
         }
         // Do not touch the clipboard: a drop is not a copy/cut.
-        self.do_paste_explicit(dest_dir, 0, Some((paths, !copy)));
+        self.do_paste_explicit(dest_dir, 0, Some((paths, !copy)), false);
     }
 
     fn do_trash_selected(&mut self) {
@@ -3313,15 +3677,18 @@ impl App {
         let tx = self.tx.clone();
         self.op_label = Some("Moving to Trash…".to_string());
         std::thread::spawn(move || {
-            let n = paths.len();
-            let originals = paths.clone();
-            let result = trash_paths(&paths);
-            let ok = result.is_ok();
+            let outcome = trash_paths_report(&paths);
+            let n = outcome.trashed.len();
             let _ = tx.send(Msg::OpDone {
-                label: format!("Moved {n} item(s) to Trash"),
-                error: result.err(),
-                undo: if ok { Some(Undo::Trash { originals }) } else { None },
-                refresh: true,
+                label: format!("Moved {} to Trash", item_count_label(n)),
+                error: outcome.error,
+                // Undo covers exactly the subset that landed.
+                undo: if outcome.trashed.is_empty() {
+                    None
+                } else {
+                    Some(Undo::Trash { originals: outcome.trashed })
+                },
+                refresh: true, clear_cut: None,
             });
         });
         self.clear_selection();
@@ -3333,8 +3700,24 @@ impl App {
         std::thread::spawn(move || {
             let mut errors = Vec::new();
             for p in &paths {
-                if let Err(e) = remove_path(p) {
-                    errors.push(e);
+                match remove_path(p) {
+                    Ok(()) => {
+                        // Deleting from Trash must not orphan the
+                        // matching .trashinfo in ../info.
+                        if let Some(info) = trash_info_for(p) {
+                            let _ = fs::remove_file(info);
+                        }
+                    }
+                    Err(e) => {
+                        // Empty Trash queues files/ and info/ entries;
+                        // an info file already removed above is done,
+                        // not an error.
+                        let already_gone = p.symlink_metadata().is_err()
+                            && p.extension().map(|x| x == "trashinfo").unwrap_or(false);
+                        if !already_gone {
+                            errors.push(e);
+                        }
+                    }
                 }
             }
             let _ = tx.send(Msg::OpDone {
@@ -3345,7 +3728,7 @@ impl App {
                     Some(errors.join("; "))
                 },
                 undo: None,
-                refresh: true,
+                refresh: true, clear_cut: None,
             });
         });
         self.clear_selection();
@@ -3485,6 +3868,32 @@ impl App {
         }
     }
 
+    /// Drawer should be open right now (setting on, something
+    /// selected, not Esc-dismissed for this selection).
+    fn preview_visible(&self) -> bool {
+        if !self.settings.preview || self.selected.is_empty() {
+            return false;
+        }
+        match (&self.preview_dismissed, self.selected_entry()) {
+            (Some(dismissed), Some(e)) => *dismissed != e.path,
+            (Some(_), None) => false, // dismissed multi-selection
+            _ => true,
+        }
+    }
+
+    fn toggle_preview(&mut self) {
+        if self.preview_dismissed.is_some() && self.settings.preview {
+            // First toggle after Esc reopens the drawer instead of
+            // turning the persisted setting off.
+            self.preview_dismissed = None;
+        } else {
+            self.settings.preview = !self.settings.preview;
+            self.preview_dismissed = None;
+            self.save_settings_now();
+        }
+        self.update_preview();
+    }
+
     fn update_preview(&mut self) {
         if !self.settings.preview {
             self.preview = None;
@@ -3494,6 +3903,12 @@ impl App {
             self.preview = None;
             return;
         };
+        if self.preview_dismissed.as_ref() == Some(&e.path) {
+            return; // Esc-dismissed for this selection; stay closed
+        }
+        if self.preview_dismissed.is_some() {
+            self.preview_dismissed = None; // selection moved on
+        }
         if self
             .preview
             .as_ref()
@@ -3508,6 +3923,11 @@ impl App {
             text: None,
             tex: None,
             requested: true,
+            folder_count: if e.is_dir {
+                fs::read_dir(&e.path).ok().map(|rd| rd.count())
+            } else {
+                None
+            },
         };
         let ext = ext_lower(&e.path);
         if !e.is_dir && media2::is_audio_path(&e.path) {
@@ -3742,7 +4162,25 @@ impl App {
         } else { self.selected_paths() }
     }
     fn in_archive(&self) -> bool { parse_archive_loc(&self.cwd).is_some() }
-    fn is_trash_dir(&self) -> bool { self.cwd == home_dir().join(".local/share/Trash/files") }
+    /// True (with a toast) when the ACTIVE pane is inside an archive:
+    /// paste/new/rename/delete must not silently act on the archive's
+    /// parent folder (active_cwd) or on fake archive-internal paths.
+    fn archive_readonly_guard(&mut self) -> bool {
+        if self.in_archive() && !(self.dual && self.active_pane == 1) {
+            self.toast("Archive is read-only — use Extract", ToastKind::Info);
+            true
+        } else {
+            false
+        }
+    }
+    fn active_is_trash(&self) -> bool {
+        let trash = extras::trash_dir().join("files");
+        if self.dual && self.active_pane == 1 {
+            self.pane2.cwd == trash
+        } else {
+            self.cwd == trash
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -4019,7 +4457,7 @@ impl App {
                 Err(e) if e == archive::CANCELLED => ("Compression cancelled".to_string(), None, None),
                 Err(e) => ("Compress failed".to_string(), Some(e), None),
             };
-            let _ = tx.send(Msg::OpDone { label, error, undo, refresh: true });
+            let _ = tx.send(Msg::OpDone { label, error, undo, refresh: true, clear_cut: None });
         });
     }
 
@@ -4055,7 +4493,7 @@ impl App {
                 Err(e) if e == archive::CANCELLED => ("Extraction cancelled".to_string(), None, None),
                 Err(e) => ("Extract failed".to_string(), Some(e), None),
             };
-            let _ = tx.send(Msg::OpDone { label, error, undo, refresh: true });
+            let _ = tx.send(Msg::OpDone { label, error, undo, refresh: true, clear_cut: None });
         });
     }
 
@@ -4063,7 +4501,7 @@ impl App {
         match act {
             Act::Navigate(p) => self.navigate(p, true),
             Act::NavigateTrash => {
-                let trash = home_dir().join(".local/share/Trash/files");
+                let trash = extras::trash_dir().join("files");
                 let _ = fs::create_dir_all(&trash);
                 self.navigate(trash, true);
             }
@@ -4092,10 +4530,13 @@ impl App {
             Act::Copy => self.do_copy_cut(false, ctx),
             Act::Cut => self.do_copy_cut(true, ctx),
             Act::Paste => {
-                let dest = self.active_cwd();
-                self.do_paste(dest, 0);
+                if !self.archive_readonly_guard() {
+                    let dest = self.active_cwd();
+                    self.do_paste(dest, 0);
+                }
             }
             Act::Rename => {
+                if self.archive_readonly_guard() { return; }
                 if self.active_selected_paths().len() >= 2 {
                     let paths = self.active_selected_paths();
                     self.dialog = Dialog::BulkRename { paths, pattern: "{name}-{n:03}".to_string() };
@@ -4107,10 +4548,23 @@ impl App {
                     self.dialog = Dialog::Rename { path: p, text };
                 }
             }
-            Act::Trash => self.do_trash_selected(),
+            Act::Trash => {
+                if self.archive_readonly_guard() {
+                    // blocked with toast
+                } else if self.active_is_trash() {
+                    // Delete inside Trash = permanent delete, through
+                    // the existing confirmation dialog.
+                    let paths = self.active_selected_paths();
+                    if !paths.is_empty() {
+                        self.dialog = Dialog::ConfirmPermanent { paths };
+                    }
+                } else {
+                    self.do_trash_selected();
+                }
+            }
             Act::EmptyTrash => {
-                let files_dir = home_dir().join(".local/share/Trash/files");
-                let info_dir = home_dir().join(".local/share/Trash/info");
+                let files_dir = extras::trash_dir().join("files");
+                let info_dir = extras::trash_dir().join("info");
                 let mut paths: Vec<PathBuf> = Vec::new();
                 for dir in [&files_dir, &info_dir] {
                     if let Ok(rd) = fs::read_dir(dir) {
@@ -4124,17 +4578,20 @@ impl App {
                 }
             }
             Act::Permanent => {
+                if self.archive_readonly_guard() { return; }
                 let paths = self.active_selected_paths();
                 if !paths.is_empty() {
                     self.dialog = Dialog::ConfirmPermanent { paths };
                 }
             }
             Act::NewFolder => {
+                if self.archive_readonly_guard() { return; }
                 self.dialog = Dialog::NewFolder {
                     text: "New Folder".to_string(),
                 }
             }
             Act::NewFile => {
+                if self.archive_readonly_guard() { return; }
                 self.dialog = Dialog::NewFile {
                     text: "new-file.txt".to_string(),
                 }
@@ -4209,6 +4666,7 @@ impl App {
                     archive::CompressOptions::new(archive::CompressFormat::Zip));
             }
             Act::BulkRename => {
+                if self.archive_readonly_guard() { return; }
                 let paths = self.active_selected_paths();
                 if paths.len() >= 2 {
                     self.dialog = Dialog::BulkRename { paths, pattern: "{name}-{n:03}".to_string() };
@@ -4252,7 +4710,7 @@ impl App {
                         },
                         None => ("Restore failed".into(), Some("trash info not found".into())),
                     };
-                    let _ = tx.send(Msg::OpDone { label, error, undo: None, refresh: true });
+                    let _ = tx.send(Msg::OpDone { label, error, undo: None, refresh: true, clear_cut: None });
                 });
             }
             Act::CopyToOtherPane | Act::MoveToOtherPane => {
@@ -4263,16 +4721,12 @@ impl App {
                         // Explicit paths: the system clipboard must never
                         // substitute different files here.
                         let cut = matches!(act, Act::MoveToOtherPane);
-                        self.do_paste_explicit(dest, 0, Some((paths, cut)));
+                        self.do_paste_explicit(dest, 0, Some((paths, cut)), false);
                     }
                 }
             }
             Act::ToggleDual => self.toggle_dual(),
-            Act::TogglePreview => {
-                self.settings.preview = !self.settings.preview;
-                self.save_settings_now();
-                self.update_preview();
-            }
+            Act::TogglePreview => self.toggle_preview(),
             Act::CompressFormat(fmt) => {
                 // Quick compress in the chosen real format, defaults.
                 let Some(format) = archive::CompressFormat::from_index(fmt) else { return };
@@ -4369,11 +4823,12 @@ impl App {
                     let r = tools::join_parts(&p);
                     let _ = tx.send(Msg::OpDone {
                         label: match &r { Ok(out) => format!("Joined into {}", out.display()), Err(_) => "Join failed".into() },
-                        error: r.err(), undo: None, refresh: true,
+                        error: r.err(), undo: None, refresh: true, clear_cut: None,
                     });
                 });
             }
             Act::SecureDelete => {
+                if self.archive_readonly_guard() { return; }
                 let paths = self.active_selected_paths();
                 if !paths.is_empty() {
                     self.dialog = Dialog::SecureDelete { paths };
@@ -4621,9 +5076,7 @@ impl App {
             return;
         }
         if ctrl && shift && pressed(egui::Key::V) {
-            self.settings.preview = !self.settings.preview;
-            self.save_settings_now();
-            self.update_preview();
+            self.toggle_preview();
             return;
         }
         if pressed(egui::Key::F3) || (ctrl && shift && pressed(egui::Key::D)) {
@@ -4675,12 +5128,13 @@ impl App {
         if pressed(egui::Key::Escape) {
             if self.palette.is_some() {
                 self.palette = None;
-            } else if self.settings.preview && !self.selected.is_empty() && self.filter_text.is_empty() {
-                // Esc closes preview drawer only when nothing else pending;
-                // fallthrough handled below by selection clear if preview off.
-                self.settings.preview = false;
-                self.save_settings_now();
-                self.update_preview();
+            } else if self.preview_visible() && self.filter_text.is_empty() {
+                // Esc closes the drawer for this selection only; the
+                // persisted preview setting is NOT turned off.
+                self.preview_dismissed = self
+                    .selected_entry()
+                    .map(|e| e.path)
+                    .or_else(|| self.selected.iter().next().cloned());
             } else if self.path_editing {
                 self.path_editing = false;
             } else if self.searching || self.loading {
@@ -4829,7 +5283,7 @@ impl App {
             });
         }
         ui.separator();
-        let in_trash = entry.path.to_string_lossy().contains("/.local/share/Trash/");
+        let in_trash = entry.path.starts_with(extras::trash_dir());
         if in_trash {
             if item(ui, "Restore from Trash") { push(Act::RestoreTrash(entry.path.clone())); ui.close_menu(); }
             if item(ui, "Delete permanently") { push(Act::Permanent); ui.close_menu(); }
@@ -4841,7 +5295,7 @@ impl App {
     fn background_context_menu(ui: &mut egui::Ui, acts: &std::cell::RefCell<Vec<Act>>, cwd: &Path) {
         // 3.0 short normal background menu.
         let push = |a: Act| acts.borrow_mut().push(a);
-        if cwd.to_string_lossy().contains("/.local/share/Trash/") {
+        if cwd.starts_with(extras::trash_dir()) {
             if ui.button("Empty Trash").clicked() {
                 push(Act::EmptyTrash);
                 ui.close_menu();
@@ -5503,49 +5957,95 @@ impl eframe::App for App {
                                     }
                                 }
                             }
-                            // Deep path: collapse middle so the current
-                            // folder (last crumb) is always visible.
-                            if crumbs.len() > 5 {
-                                let n = crumbs.len();
-                                let mut collapsed = vec![crumbs[0].clone()];
-                                collapsed.push(("…".to_string(), crumbs[n - 4].1.clone()));
-                                collapsed.extend_from_slice(&crumbs[n - 3..]);
-                                crumbs = collapsed;
-                            }
-                            egui::ScrollArea::horizontal()
-                                .id_salt("crumbs")
-                                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                                .show(&mut child, |ui| {
-                                    ui.horizontal_centered(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 2.0;
-                                        let last = crumbs.len().saturating_sub(1);
-                                        for (i, (label, path)) in crumbs.into_iter().enumerate() {
-                                            if i > 0 {
-                                                ui.label(egui::RichText::new("›").color(pal.faint));
-                                            }
-                                            let is_last = i == last;
-                                            let btn = egui::Button::new(
-                                                egui::RichText::new(&label).size(13.0)
-                                                    .color(if is_last { pal.text } else { pal.muted }).strong(),
-                                            )
-                                            .fill(if is_last { pal.selected } else { egui::Color32::TRANSPARENT })
-                                            .stroke(egui::Stroke::NONE)
-                                            .rounding(egui::Rounding::same(7.0))
-                                            .min_size(egui::vec2(0.0, 28.0));
-                                            let resp = ui.add(btn);
-                                            if let Some(payload) = resp.dnd_release_payload::<DragPayload>() {
-                                                acts.borrow_mut().push(Act::Drop {
-                                                    paths: payload.paths.clone(),
-                                                    dest: real_dir_of(&path),
-                                                    copy: ui.input(|inp| inp.modifiers.ctrl),
-                                                });
-                                            }
-                                            if resp.clicked() && !is_last {
-                                                acts.borrow_mut().push(Act::Navigate(path));
-                                            }
+                            // Width-aware collapse: middle crumbs drop
+                            // behind one "…" so the current folder (last
+                            // crumb) is never clipped off the right edge.
+                            // The last crumb is ellipsized only when it
+                            // alone is wider than the whole bar.
+                            let measure = |ui: &egui::Ui, text: &str| {
+                                ui.fonts(|f| {
+                                    f.layout_no_wrap(
+                                        text.to_string(),
+                                        egui::FontId::proportional(13.0),
+                                        egui::Color32::WHITE,
+                                    )
+                                    .size()
+                                    .x
+                                    // Labels render strong; plain measure
+                                    // underestimates, so pad by 6%.
+                                    * 1.06
+                                })
+                            };
+                            // Button width = text + 11px padding each
+                            // side (+2 safety for the strong weight).
+                            let widths: Vec<f32> = crumbs
+                                .iter()
+                                .map(|(label, _)| measure(&child, label) + 24.0)
+                                .collect();
+                            let sep_w = measure(&child, "›") + 4.0;
+                            let ellipsis_w = measure(&child, "…") + 4.0;
+                            let plan = plan_breadcrumbs(
+                                &widths,
+                                content_rect.width(),
+                                sep_w,
+                                ellipsis_w,
+                            );
+                            let last_idx = crumbs.len().saturating_sub(1);
+                            child.horizontal_centered(|ui| {
+                                ui.spacing_mut().item_spacing.x = 2.0;
+                                let mut first_shown = true;
+                                for &i in &plan.indices {
+                                    if !first_shown {
+                                        ui.label(egui::RichText::new("›").color(pal.faint));
+                                    } else if plan.ellipsis && i == last_idx && plan.indices.len() == 1 {
+                                        ui.label(egui::RichText::new("…").color(pal.faint));
+                                        ui.label(egui::RichText::new("›").color(pal.faint));
+                                    }
+                                    first_shown = false;
+                                    let (label, path) = &crumbs[i];
+                                    let is_last = i == last_idx;
+                                    let shown = if is_last {
+                                        match plan.last_max_w {
+                                            Some(max_w) => ellipsize_to_width(
+                                                label,
+                                                (max_w - 24.0).max(8.0),
+                                                |t| measure(ui, t),
+                                            ),
+                                            None => label.clone(),
                                         }
-                                    });
-                                });
+                                    } else {
+                                        label.clone()
+                                    };
+                                    let btn = egui::Button::new(
+                                        egui::RichText::new(&shown).size(13.0)
+                                            .color(if is_last { pal.text } else { pal.muted }).strong(),
+                                    )
+                                    .fill(if is_last { pal.selected } else { egui::Color32::TRANSPARENT })
+                                    .stroke(egui::Stroke::NONE)
+                                    .rounding(egui::Rounding::same(7.0))
+                                    .min_size(egui::vec2(0.0, 28.0));
+                                    let resp = ui.add(btn);
+                                    if is_last && shown != *label {
+                                        resp.clone().on_hover_text(label.clone());
+                                    }
+                                    if let Some(payload) = resp.dnd_release_payload::<DragPayload>() {
+                                        acts.borrow_mut().push(Act::Drop {
+                                            paths: payload.paths.clone(),
+                                            dest: real_dir_of(path),
+                                            copy: ui.input(|inp| inp.modifiers.ctrl),
+                                        });
+                                    }
+                                    if resp.clicked() && !is_last {
+                                        acts.borrow_mut().push(Act::Navigate(path.clone()));
+                                    }
+                                    // "…" stands for the dropped middle
+                                    // crumbs, right after the first crumb.
+                                    if plan.ellipsis && i == 0 && plan.indices.len() > 1 {
+                                        ui.label(egui::RichText::new("›").color(pal.faint));
+                                        ui.label(egui::RichText::new("…").color(pal.faint));
+                                    }
+                                }
+                            });
                         }
                         // Pencil inside right edge of the same rect.
                         let mut pencil_ui = ui.new_child(egui::UiBuilder::new().max_rect(pencil_rect).layout(egui::Layout::centered_and_justified(egui::Direction::LeftToRight)));
@@ -5676,7 +6176,7 @@ impl eframe::App for App {
                         section(ui, "VIEW");
                         if toggle(ui, self.settings.hidden, "Hidden files") { self.settings.hidden = !self.settings.hidden; changed = true; self.refilter(); }
                         if toggle(ui, self.settings.folders_first, "Folders first") { self.settings.folders_first = !self.settings.folders_first; changed = true; self.resort_and_refilter(); }
-                        if toggle(ui, self.settings.preview, "Preview pane") { self.settings.preview = !self.settings.preview; changed = true; self.update_preview(); }
+                        if toggle(ui, self.settings.preview, "Preview pane") { self.settings.preview = !self.settings.preview; self.preview_dismissed = None; changed = true; self.update_preview(); }
                         if toggle(ui, self.dual, "Dual pane") { self.toggle_dual(); }
                         section(ui, "GROUP BY");
                         for (v, label) in [(0u8, "No grouping"), (1, "Type"), (2, "Date")] {
@@ -5770,7 +6270,7 @@ impl eframe::App for App {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 10.0;
                     ui.label(
-                        egui::RichText::new(format!("{} items", self.display.len()))
+                        egui::RichText::new(item_count_label(self.display.len()))
                             .size(12.5)
                             .color(pal.muted),
                     );
@@ -5797,30 +6297,6 @@ impl eframe::App for App {
                             ui.label(egui::RichText::new(format!("⎇ {}", git.branch)).size(12.0).color(pal.accent_soft));
                         }
                     }
-                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        egui::Frame::none()
-                            .fill(pal.surface)
-                            .rounding(egui::Rounding::same(999.0))
-                            .inner_margin(egui::Margin::symmetric(9.0, 2.0))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "scanned in {:.1} ms",
-                                        self.scan_ms
-                                    ))
-                                    .size(11.5)
-                                    .color(pal.muted),
-                                );
-                            });
-                        ui.label(
-                            egui::RichText::new(truncate_left(
-                                &self.cwd.display().to_string(),
-                                52,
-                            ))
-                            .size(12.0)
-                            .color(pal.faint),
-                        );
-                    });
                 });
             });
 
@@ -5994,7 +6470,7 @@ impl eframe::App for App {
             });
 
         // ---- Preview pane: auto-slide on selection, hide on empty ----
-        let preview_target = if self.settings.preview && !self.selected.is_empty() { 1.0 } else { 0.0 };
+        let preview_target = if self.preview_visible() { 1.0 } else { 0.0 };
         if (self.preview_anim - preview_target).abs() > 0.001 {
             let dt = ctx.input(|i| i.stable_dt).clamp(0.0, 0.05);
             let step = dt / 0.18;
@@ -6213,7 +6689,7 @@ impl App {
                         ui.painter().rect_filled(r, 9.0, pal.selected);
                         ui.painter().rect_stroke(r, 9.0, egui::Stroke::new(1.0_f32, pal.accent));
                     } else if resp.hovered() {
-                        ui.painter().rect_filled(r, 9.0, pal.hover);
+                        ui.painter().rect_filled(r, 9.0, row_hover_color(pal, 1.0));
                     }
                     let bs = if self.settings.compact { 20.0 } else { 28.0 };
                     let badge = egui::Rect::from_min_size(egui::pos2(r.left() + 8.0, r.center().y - bs / 2.0), egui::vec2(bs, bs));
@@ -6327,7 +6803,7 @@ impl App {
                 "refresh" => acts.borrow_mut().push(Act::Refresh),
                 "select-all" => acts.borrow_mut().push(Act::SelectAll),
                 "hidden" => { self.settings.hidden = !self.settings.hidden; self.save_settings_now(); self.refilter(); }
-                "preview" => { self.settings.preview = !self.settings.preview; self.save_settings_now(); self.update_preview(); }
+                "preview" => self.toggle_preview(),
                 "list" => { self.settings.grid = false; self.record_folder_view(); }
                 "grid" => { self.settings.grid = true; self.record_folder_view(); }
                 "group-type" => { self.settings.group = 1; self.save_settings_now(); self.resort_and_refilter(); }
@@ -6551,9 +7027,13 @@ impl App {
                     ui.add_space(5.0);
                 };
                 if e.is_dir {
-                    row(ui, "Items", match fs::read_dir(&e.path) {
-                        Ok(rd) => format!("{}", rd.count()),
-                        Err(_) => "—".to_string(),
+                    // Cached in PreviewState at selection time.
+                    let count = self.preview.as_ref()
+                        .filter(|p| p.path == e.path)
+                        .and_then(|p| p.folder_count);
+                    row(ui, "Items", match count {
+                        Some(n) => format!("{n}"),
+                        None => "—".to_string(),
                     });
                 } else {
                     row(ui, "Size", format!("{} ({} bytes)", e.size_text, e.size));
@@ -6588,7 +7068,11 @@ impl App {
                 .rounding(egui::Rounding::same(10.0))
                 .inner_margin(egui::Margin::same(10.0))
                 .show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
+                    // Frame margins are 10px each side: content is
+                    // 20px narrower, or the box overflows the pane.
+                    let w = preview_content_width(ui.available_width());
+                    ui.set_min_width(w);
+                    ui.set_max_width(w);
                     egui::ScrollArea::vertical()
                         .id_salt("preview_text")
                         .max_height(220.0)
@@ -6847,6 +7331,10 @@ impl App {
         }
 
         let avail_w = ui.available_width();
+        let cut_paths: HashSet<PathBuf> = match &self.clipboard {
+            Some((paths, true)) => paths.iter().cloned().collect(),
+            _ => HashSet::new(),
+        };
         // Full pane rect: rubber-band may start in the empty space below
         // a short list/grid, which is outside the scroll viewport.
         let pane_rect = ui.available_rect_before_wrap();
@@ -6857,13 +7345,19 @@ impl App {
             let mod_w = 146.0f32;
             let type_w = 112.0f32;
             let name_w = (avail_w - size_w - mod_w - type_w - 28.0).max(140.0);
+            // One set of column offsets for header AND rows.
+            let badge_size = if compact { 20.0 } else { 28.0 };
+            let cols = list_columns(name_w, size_w, mod_w, badge_size);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
+                // text_dx: label anchor offset inside the header rect,
+                // taken from the same ListColumns the rows use.
                 let header = |ui: &mut egui::Ui,
                               app: &App,
                               key: SortKey,
                               label: &str,
                               w: f32,
+                              text_dx: f32,
                               align_right: bool| {
                     let text = label.to_string();
                     let color = if app.settings.sort_key == key {
@@ -6874,12 +7368,24 @@ impl App {
                     let (rect, resp) =
                         ui.allocate_exact_size(egui::vec2(w, 30.0), egui::Sense::click());
                     if resp.hovered() {
-                        ui.painter().rect_filled(rect, egui::Rounding::same(6.0), pal.hover);
+                        ui.painter().rect_filled(rect, egui::Rounding::same(6.0), row_hover_color(pal, 1.0));
                     }
+                    let sorted = app.settings.sort_key == key;
+                    // Measured label width, so the sort arrow gets a
+                    // real gap instead of a per-character estimate.
+                    let text_w = ui.fonts(|f| {
+                        f.layout_no_wrap(text.clone(), egui::FontId::proportional(12.0), color)
+                            .size()
+                            .x
+                    });
+                    // Right-aligned: label+arrow group ends at the
+                    // column's right edge, arrow after the label.
+                    let label_right = rect.left() + text_dx;
                     let pos = if align_right {
-                        egui::pos2(rect.right() - 12.0, rect.center().y)
+                        let right = if sorted { label_right - 14.0 } else { label_right };
+                        egui::pos2(right, rect.center().y)
                     } else {
-                        egui::pos2(rect.left() + 4.0, rect.center().y)
+                        egui::pos2(rect.left() + text_dx, rect.center().y)
                     };
                     ui.painter().text(
                         pos,
@@ -6892,11 +7398,13 @@ impl App {
                         egui::FontId::proportional(12.0),
                         color,
                     );
-                    if app.settings.sort_key == key {
+                    if sorted {
+                        // Arrow centre 10px past the label end:
+                        // 6px clear gap + 4px half-arrow.
                         let tx = if align_right {
-                            rect.right() - 8.0
+                            label_right - 4.0
                         } else {
-                            rect.left() + 14.0 + text.len() as f32 * 6.4
+                            rect.left() + text_dx + text_w + 10.0
                         };
                         let cy = rect.center().y;
                         let pts = if app.settings.sort_asc {
@@ -6920,17 +7428,16 @@ impl App {
                     }
                     resp.clicked()
                 };
-                ui.add_space(46.0);
-                if header(ui, self, SortKey::Name, "Name", name_w - 46.0, false) {
+                if header(ui, self, SortKey::Name, "Name", name_w, cols.name_x, false) {
                     acts.borrow_mut().push(Act::Sort(SortKey::Name));
                 }
-                if header(ui, self, SortKey::Size, "Size", size_w, true) {
+                if header(ui, self, SortKey::Size, "Size", size_w, cols.size_right - name_w, true) {
                     acts.borrow_mut().push(Act::Sort(SortKey::Size));
                 }
-                if header(ui, self, SortKey::Modified, "Modified", mod_w, false) {
+                if header(ui, self, SortKey::Modified, "Modified", mod_w, cols.modified_x - name_w - size_w, false) {
                     acts.borrow_mut().push(Act::Sort(SortKey::Modified));
                 }
-                if header(ui, self, SortKey::Type, "Type", type_w, false) {
+                if header(ui, self, SortKey::Type, "Type", type_w, cols.type_x - name_w - size_w - mod_w, false) {
                     acts.borrow_mut().push(Act::Sort(SortKey::Type));
                 }
             });
@@ -6947,10 +7454,6 @@ impl App {
                     (pos as f32 * row_h - 120.0).max(0.0),
                 );
             }
-            let cut_paths: HashSet<PathBuf> = match &self.clipboard {
-                Some((paths, true)) => paths.iter().cloned().collect(),
-                _ => HashSet::new(),
-            };
             // Group headers (type/date) as extra rows when grouping is on.
             #[derive(Clone)]
             enum RowKind { Header(String), Item(usize) }
@@ -6992,9 +7495,10 @@ impl App {
                     let is_sel = self.selected.contains(&e.path);
                     let drop_hover = e.is_dir
                         && resp.dnd_hover_payload::<DragPayload>().is_some();
-                    // Smooth hover fade (single animated value, bounded).
+                    // Smooth hover fade, animated per row: a shared
+                    // id made every row fight over one value.
                     let hover_t = ctx.animate_bool_with_time_and_easing(
-                        egui::Id::new("row_hover"),
+                        egui::Id::new(("row_hover", &e.path)),
                         resp.hovered() || drop_hover,
                         0.12,
                         egui::emath::easing::cubic_out,
@@ -7015,17 +7519,9 @@ impl App {
                             8.0,
                             egui::Stroke::new(1.5_f32, pal.accent),
                         );
-                    } else if hover_t > 0.01 && self.hovered_key.as_ref() == Some(&e.path) {
-                        ui.painter().rect_filled(
-                            rect,
-                            8.0,
-                            lerp_color(pal.bg, pal.hover, hover_t),
-                        );
-                    } else if resp.hovered() {
-                        ui.painter().rect_filled(rect, 9.0, pal.hover);
-                    }
-                    if resp.hovered() {
-                        self.hovered_key = Some(e.path.clone());
+                    } else if hover_t > 0.01 {
+                        // Fainter than selection, always.
+                        ui.painter().rect_filled(rect, 8.0, row_hover_color(pal, hover_t));
                     }
                     let dimmed = cut_paths.contains(&e.path);
                     let name_color = if dimmed || e.hidden {
@@ -7034,7 +7530,6 @@ impl App {
                         pal.text
                     };
                     let meta_color = if dimmed { pal.faint } else { pal.muted };
-                    let badge_size = if compact { 20.0 } else { 28.0 };
                     let badge = egui::Rect::from_min_size(
                         egui::pos2(
                             rect.left() + 8.0,
@@ -7064,7 +7559,7 @@ impl App {
                         draw_badge(ui.painter(), badge, e.cat, self.settings.dark);
                     }
                     let painter = ui.painter();
-                    let name_x = rect.left() + 8.0 + badge_size + 10.0;
+                    let name_x = rect.left() + cols.name_x;
                     let max_name_chars =
                         (((name_w - badge_size - 26.0) / if compact { 7.0 } else { 7.8 }) as usize).max(4);
                     let name_y = if self.searching && !compact { rect.center().y - 8.0 } else { rect.center().y };
@@ -7108,24 +7603,21 @@ impl App {
                         );
                     }
                     painter.text(
-                        egui::pos2(rect.left() + name_w + size_w - 10.0, rect.center().y),
+                        egui::pos2(rect.left() + cols.size_right, rect.center().y),
                         egui::Align2::RIGHT_CENTER,
                         &e.size_text,
                         egui::FontId::proportional(if compact { 12.0 } else { 13.0 }),
                         meta_color,
                     );
                     painter.text(
-                        egui::pos2(rect.left() + name_w + size_w + 12.0, rect.center().y),
+                        egui::pos2(rect.left() + cols.modified_x, rect.center().y),
                         egui::Align2::LEFT_CENTER,
                         &e.mod_text,
                         egui::FontId::proportional(if compact { 12.0 } else { 13.0 }),
                         meta_color,
                     );
                     painter.text(
-                        egui::pos2(
-                            rect.left() + name_w + size_w + mod_w + 12.0,
-                            rect.center().y,
-                        ),
+                        egui::pos2(rect.left() + cols.type_x, rect.center().y),
                         egui::Align2::LEFT_CENTER,
                         truncate_to(&e.kind, 15),
                         egui::FontId::proportional(if compact { 12.0 } else { 13.0 }),
@@ -7222,8 +7714,9 @@ impl App {
                                     egui::Stroke::new(1.5_f32, pal.accent),
                                 );
                             } else if resp.hovered() {
-                                ui.painter().rect_filled(rect, gm.radius, pal.hover);
+                                ui.painter().rect_filled(rect, gm.radius, row_hover_color(pal, 1.0));
                             }
+                            let dimmed = cut_paths.contains(&e.path);
                             // Thumbnail or badge.
                             let thumb_tex = if matches!(e.cat, Cat::Image | Cat::Video | Cat::Audio | Cat::Pdf) {
                                 match self.thumbs.get(&e.path) {
@@ -7257,9 +7750,22 @@ impl App {
                                 );
                                 draw_badge(ui.painter(), badge, e.cat, self.settings.dark);
                             }
+                            if dimmed {
+                                let icon_rect = egui::Rect::from_center_size(
+                                    egui::pos2(rect.center().x, rect.top() + gm.icon_cy),
+                                    egui::vec2(gm.badge + 8.0, gm.badge + 8.0),
+                                );
+                                ui.painter().rect_filled(
+                                    icon_rect,
+                                    8.0,
+                                    egui::Color32::from_rgba_unmultiplied(
+                                        pal.bg.r(), pal.bg.g(), pal.bg.b(), 120),
+                                );
+                            }
                             let painter = ui.painter();
                             let (line1, line2) = wrap_grid_name(&e.name, gm.name_chars);
-                            let name_col = if e.hidden { pal.faint } else { pal.text };
+                            // Cut items dim in grid too, like list.
+                            let name_col = if dimmed || e.hidden { pal.faint } else { pal.text };
                             match &line2 {
                                 None => {
                                     painter.text(
@@ -7447,46 +7953,55 @@ impl App {
                                 || (resp.lost_focus()
                                     && ui.input(|i| i.key_pressed(egui::Key::Enter)))
                             {
-                                let new_name = text.trim();
-                                if !new_name.is_empty() && !new_name.contains('/') && new_name != "." && new_name != ".." {
-                                    if let Some(parent) = path.parent() {
-                                        let dst = parent.join(new_name);
-                                        if dst.symlink_metadata().is_ok() && dst != path {
-                                            self.toast(
-                                                format!(
-                                                    "Cannot rename: {new_name} already exists"
-                                                ),
-                                                ToastKind::Error,
-                                            );
-                                        } else if dst != path {
-                                            match fs::rename(&path, &dst) {
-                                                Ok(()) => {
-                                                    self.toast(
-                                                        format!("Renamed to {new_name}"),
-                                                        ToastKind::Ok,
-                                                    );
-                                                    self.redo_stack.clear();
-                                                    self.undo_stack.push(Undo::Rename {
-                                                        from: path.clone(),
-                                                        to: dst.clone(),
-                                                    });
-                                                    if let Some(c) = self.tags.remove(&path) {
-                                                        self.tags.insert(dst.clone(), c);
-                                                        extras::save_tags(&self.tags);
-                                                    }
-                                                    self.selected.clear();
-                                                    self.selected.insert(dst);
-                                                    self.refresh_sel_stats();
-                                                }
-                                                Err(e) => self.toast(
-                                                    format!("Rename failed: {}", friendly_error(&e)),
+                                // No trim: spaces are part of the name.
+                                // Invalid names get feedback and the
+                                // dialog stays open to fix them.
+                                match validate_new_name(&text) {
+                                    Err(e) => self.toast(e, ToastKind::Error),
+                                    Ok(new_name) => {
+                                        if parse_archive_loc(&path).is_some() {
+                                            self.toast("Archive is read-only — use Extract", ToastKind::Info);
+                                            close = true;
+                                        } else if let Some(parent) = path.parent() {
+                                            let dst = parent.join(new_name);
+                                            if dst == path {
+                                                close = true;
+                                            } else if dst.symlink_metadata().is_ok() {
+                                                self.toast(
+                                                    format!("Cannot rename: {new_name} already exists"),
                                                     ToastKind::Error,
-                                                ),
+                                                );
+                                            } else {
+                                                match fs::rename(&path, &dst) {
+                                                    Ok(()) => {
+                                                        self.toast(
+                                                            format!("Renamed to {new_name}"),
+                                                            ToastKind::Ok,
+                                                        );
+                                                        self.redo_stack.clear();
+                                                        self.push_undo(Undo::Rename {
+                                                            from: path.clone(),
+                                                            to: dst.clone(),
+                                                        });
+                                                        if let Some(c) = self.tags.remove(&path) {
+                                                            self.tags.insert(dst.clone(), c);
+                                                            extras::save_tags(&self.tags);
+                                                        }
+                                                        self.selected.clear();
+                                                        self.selected.insert(dst);
+                                                        self.refresh_sel_stats();
+                                                        close = true;
+                                                        self.start_scan();
+                                                        if self.dual { self.scan_pane2(); }
+                                                    }
+                                                    Err(e) => self.toast(
+                                                        format!("Rename failed: {}", friendly_error(&e)),
+                                                        ToastKind::Error,
+                                                    ),
+                                                }
                                             }
                                         }
                                     }
-                                    close = true;
-                                    self.start_scan();
                                 }
                             }
                             if ui.button("Cancel").clicked() {
@@ -7529,27 +8044,34 @@ impl App {
                                 || (resp.lost_focus()
                                     && ui.input(|i| i.key_pressed(egui::Key::Enter)))
                             {
-                                let name = text.trim();
-                                if !name.is_empty() && !name.contains('/') && name != "." && name != ".." {
-                                    let target = self.active_cwd().join(name);
-                                    match fs::create_dir(&target) {
-                                        Ok(()) => {
-                                            self.toast(
-                                                format!("Created folder {name}"),
-                                                ToastKind::Ok,
-                                            );
-                                            self.redo_stack.clear();
-                                            self.undo_stack.push(Undo::Created {
-                                                paths: vec![target],
-                                            });
+                                match validate_new_name(&text) {
+                                    Err(e) => self.toast(e, ToastKind::Error),
+                                    Ok(name) => {
+                                        if self.archive_readonly_guard() {
+                                            close = true;
+                                        } else {
+                                            let target = self.active_cwd().join(name);
+                                            match fs::create_dir(&target) {
+                                                Ok(()) => {
+                                                    self.toast(
+                                                        format!("Created folder {name}"),
+                                                        ToastKind::Ok,
+                                                    );
+                                                    self.redo_stack.clear();
+                                                    self.push_undo(Undo::Created {
+                                                        paths: vec![target],
+                                                    });
+                                                    close = true;
+                                                    self.start_scan();
+                                                    if self.dual { self.scan_pane2(); }
+                                                }
+                                                Err(e) => self.toast(
+                                                    format!("Create failed: {}", friendly_error(&e)),
+                                                    ToastKind::Error,
+                                                ),
+                                            }
                                         }
-                                        Err(e) => self.toast(
-                                            format!("Create failed: {}", friendly_error(&e)),
-                                            ToastKind::Error,
-                                        ),
                                     }
-                                    close = true;
-                                    self.start_scan();
                                 }
                             }
                             if ui.button("Cancel").clicked() {
@@ -7592,34 +8114,41 @@ impl App {
                                 || (resp.lost_focus()
                                     && ui.input(|i| i.key_pressed(egui::Key::Enter)))
                             {
-                                let name = text.trim();
-                                if !name.is_empty() && !name.contains('/') && name != "." && name != ".." {
-                                    let target = self.active_cwd().join(name);
-                                    if target.symlink_metadata().is_ok() {
-                                        self.toast(
-                                            format!("Cannot create: {name} already exists"),
-                                            ToastKind::Error,
-                                        );
-                                    } else {
-                                        match create_new_file(&target) {
-                                            Ok(()) => {
+                                match validate_new_name(&text) {
+                                    Err(e) => self.toast(e, ToastKind::Error),
+                                    Ok(name) => {
+                                        if self.archive_readonly_guard() {
+                                            close = true;
+                                        } else {
+                                            let target = self.active_cwd().join(name);
+                                            if target.symlink_metadata().is_ok() {
                                                 self.toast(
-                                                    format!("Created file {name}"),
-                                                    ToastKind::Ok,
+                                                    format!("Cannot create: {name} already exists"),
+                                                    ToastKind::Error,
                                                 );
-                                                self.redo_stack.clear();
-                                            self.undo_stack.push(Undo::Created {
-                                                    paths: vec![target],
-                                                });
+                                            } else {
+                                                match create_new_file(&target) {
+                                                    Ok(()) => {
+                                                        self.toast(
+                                                            format!("Created file {name}"),
+                                                            ToastKind::Ok,
+                                                        );
+                                                        self.redo_stack.clear();
+                                                        self.push_undo(Undo::Created {
+                                                            paths: vec![target],
+                                                        });
+                                                        close = true;
+                                                        self.start_scan();
+                                                        if self.dual { self.scan_pane2(); }
+                                                    }
+                                                    Err(e) => self.toast(
+                                                        format!("Create failed: {e}"),
+                                                        ToastKind::Error,
+                                                    ),
+                                                }
                                             }
-                                            Err(e) => self.toast(
-                                                format!("Create failed: {e}"),
-                                                ToastKind::Error,
-                                            ),
                                         }
                                     }
-                                    close = true;
-                                    self.start_scan();
                                 }
                             }
                             if ui.button("Cancel").clicked() {
@@ -7759,7 +8288,7 @@ impl App {
                     Some(0) => self.toast("Paste cancelled", ToastKind::Info),
                     Some(mode) => {
                         self.clipboard = Some((pending.paths.clone(), pending.cut));
-                        self.do_paste_explicit(pending.dest_dir.clone(), mode, Some((pending.paths.clone(), pending.cut)));
+                        self.do_paste_explicit(pending.dest_dir.clone(), mode, Some((pending.paths.clone(), pending.cut)), true);
                     }
                     None if open => {
                         self.dialog = Dialog::ConfirmOverwrite { conflicts, pending };
@@ -7865,7 +8394,7 @@ impl App {
                                         }
                                         extras::save_tags(&self.tags);
                                         self.redo_stack.clear();
-                                                    self.undo_stack.push(Undo::BulkRename { pairs: done });
+                                                    self.push_undo(Undo::BulkRename { pairs: done });
                                         self.toast(format!("Renamed {} items", paths.len()), ToastKind::Ok);
                                     }
                                     Err(e) => self.toast(format!("Bulk rename failed: {e}"), ToastKind::Error),
@@ -7989,16 +8518,26 @@ impl App {
                                 ui.add_space(8.0);
                                 ui.horizontal(|ui| {
                                     if ui.add_enabled(!checked.is_empty(), egui::Button::new(format!("Move {} checked to Trash", checked.len()))).clicked() {
-                                        let paths: Vec<PathBuf> = checked.iter().cloned().collect();
+                                        let checked2 = checked.clone();
+                                        let groups2 = groups.clone();
                                         let tx = self.tx.clone();
                                         std::thread::spawn(move || {
-                                            let originals = paths.clone();
-                                            let r = trash_paths(&paths);
+                                            let (paths, rerrors) = tools::reverify_before_trash(&groups2, &checked2);
+                                            let mut outcome = trash_paths_report(&paths);
+                                            if !rerrors.is_empty() {
+                                                let extra = format!("{} changed file(s) kept", rerrors.len());
+                                                outcome.error = Some(match outcome.error { Some(e) => format!("{e}; {extra}"), None => extra });
+                                            }
+                                            let n = outcome.trashed.len();
                                             let _ = tx.send(Msg::OpDone {
-                                                label: format!("Moved {} duplicate(s) to Trash", originals.len()),
-                                                error: r.err(),
-                                                undo: Some(Undo::Trash { originals }),
-                                                refresh: true,
+                                                label: format!("Moved {n} duplicate(s) to Trash"),
+                                                error: outcome.error,
+                                                undo: if outcome.trashed.is_empty() {
+                                                    None
+                                                } else {
+                                                    Some(Undo::Trash { originals: outcome.trashed })
+                                                },
+                                                refresh: true, clear_cut: None,
                                             });
                                         });
                                         close = true;
@@ -8105,7 +8644,7 @@ impl App {
                                         label: format!("Converted {} image(s){}", ok.len(), if failed > 0 { format!(", {failed} failed") } else { String::new() }),
                                         error: if ok.is_empty() { Some("no images converted".into()) } else { None },
                                         undo: if ok.is_empty() { None } else { Some(Undo::Created { paths: ok }) },
-                                        refresh: true,
+                                        refresh: true, clear_cut: None,
                                     });
                                 });
                                 close = true;
@@ -8145,7 +8684,7 @@ impl App {
                                     let r = tools::split_file(&path, mb * 1024 * 1024);
                                     let _ = tx.send(Msg::OpDone {
                                         label: match &r { Ok(parts) => format!("Split into {} part(s)", parts.len()), Err(_) => "Split failed".into() },
-                                        error: r.err(), undo: None, refresh: true,
+                                        error: r.err(), undo: None, refresh: true, clear_cut: None,
                                     });
                                 });
                                 close = true;
@@ -8179,12 +8718,19 @@ impl App {
                                 std::thread::spawn(move || {
                                     let mut errors = Vec::new();
                                     for p in &paths {
-                                        if let Err(e) = tools::secure_delete(p) { errors.push(e); }
+                                        match tools::secure_delete(p) {
+                                            Ok(()) => {
+                                                if let Some(info) = trash_info_for(p) {
+                                                    let _ = fs::remove_file(info);
+                                                }
+                                            }
+                                            Err(e) => errors.push(e),
+                                        }
                                     }
                                     let _ = tx.send(Msg::OpDone {
                                         label: format!("Securely deleted {} item(s)", paths.len() - errors.len()),
                                         error: if errors.is_empty() { None } else { Some(errors.join("; ")) },
-                                        undo: None, refresh: true,
+                                        undo: None, refresh: true, clear_cut: None,
                                     });
                                 });
                                 close = true;
@@ -8476,7 +9022,7 @@ impl App {
                                 match server_uri(&text) {
                                     Some(uri) => {
                                         let tx = self.tx.clone();
-                                        self.toast(format!("Connecting to {uri}\u{2026}"), ToastKind::Info);
+                                        self.toast(format!("Connecting to {}\u{2026}", redact_uri_password(&uri)), ToastKind::Info);
                                         std::thread::spawn(move || {
                                             // gio mount may prompt via GVfs agent;
                                             // never block the UI thread on it.
@@ -8485,12 +9031,14 @@ impl App {
                                             match out {
                                                 Ok(o) if o.status.success() => {
                                                     let _ = tx.send(Msg::Toast {
-                                                        label: format!("Connected to {uri}"), error: false });
+                                                        label: format!("Connected to {}", redact_uri_password(&uri)), error: false });
                                                     let _ = tx.send(Msg::NavigateTo(gvfs_dir()));
                                                 }
                                                 Ok(o) => {
                                                     let err = String::from_utf8_lossy(&o.stderr);
-                                                    let msg = err.lines().next().unwrap_or("mount failed").to_string();
+                                                    // gio's stderr can echo the URI,
+                                                    // password included: redact it.
+                                                    let msg = redact_uri_password(err.lines().next().unwrap_or("mount failed"));
                                                     let _ = tx.send(Msg::Toast {
                                                         label: format!("Could not connect: {msg}"), error: true });
                                                 }
@@ -9024,12 +9572,28 @@ mod tests {
     #[test]
     fn single_instance_lock_excludes_second() {
         let path = std::env::temp_dir().join(format!("astro-lock-test-{}.lock", std::process::id()));
-        let first = try_lock(&path);
-        assert!(first.is_some());
-        assert!(try_lock(&path).is_none(), "second lock must fail while held");
-        drop(first);
-        assert!(try_lock(&path).is_some(), "lock frees on drop");
         let _ = fs::remove_file(&path);
+        let first = match try_lock(&path) {
+            LockOutcome::Acquired(f) => f,
+            _ => panic!("first lock must be acquired"),
+        };
+        assert!(matches!(try_lock(&path), LockOutcome::Held),
+            "second lock is Held, distinct from a locking failure");
+        drop(first);
+        assert!(matches!(try_lock(&path), LockOutcome::Acquired(_)),
+            "lock frees on drop");
+        let _ = fs::remove_file(&path);
+        // A symlink at the lock path is refused (O_NOFOLLOW), and the
+        // link target is never created/touched.
+        let dir = tmpdir("locklink");
+        let target = dir.join("target");
+        let link = dir.join("link.lock");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(matches!(try_lock(&link), LockOutcome::Failed));
+        assert!(target.symlink_metadata().is_err(), "symlink target untouched");
+        // Missing parent dir is a failure, not "held by someone else".
+        assert!(matches!(try_lock(&dir.join("nope/x.lock")), LockOutcome::Failed));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -9362,6 +9926,182 @@ mod tests {
         assert!(rubber_origin_on_item(&grid, egui::pos2(150.0, 50.0), 10));
         assert!(!rubber_origin_on_item(&grid, egui::pos2(97.0, 50.0), 10), "gap starts rubber-band");
         assert!(!rubber_origin_on_item(&grid, egui::pos2(350.0, 250.0), 10), "past last item");
+    }
+
+    #[test]
+    fn item_label_and_count_format() {
+        assert_eq!(item_count_label(0), "0 items");
+        assert_eq!(item_count_label(1), "1 item");
+        assert_eq!(item_count_label(2), "2 items");
+        assert_eq!(format_count(10_000), "10,000");
+        assert_eq!(format_count(100_000), "100,000");
+        assert_eq!(format_count(999), "999");
+    }
+
+    #[test]
+    fn capped_push_depth_is_post_cap() {
+        let mut stack: Vec<i32> = (0..20).collect();
+        // Toast depth after pushing onto a full stack stays 20, not 21.
+        assert_eq!(capped_push(&mut stack, 99, 20), 20);
+        assert_eq!(stack.len(), 20);
+        assert_eq!(stack[0], 1, "oldest dropped");
+        assert_eq!(*stack.last().unwrap(), 99);
+        let mut small = vec![1];
+        assert_eq!(capped_push(&mut small, 2, 20), 2);
+    }
+
+    #[test]
+    fn validate_name_preserves_spaces() {
+        assert_eq!(validate_new_name("  report .pdf "), Ok("  report .pdf "));
+        assert_eq!(validate_new_name("a b"), Ok("a b"));
+        assert!(validate_new_name("").is_err());
+        assert!(validate_new_name("   ").is_err(), "whitespace-only is empty");
+        assert!(validate_new_name("a/b").is_err());
+        assert!(validate_new_name(".").is_err());
+        assert!(validate_new_name("..").is_err());
+        assert_eq!(validate_new_name(" .. "), Ok(" .. "), "spaced dots are a real name");
+    }
+
+    #[test]
+    fn redact_uri_passwords() {
+        assert_eq!(redact_uri_password("smb://user:secret@nas/share"),
+            "smb://user:\u{2022}\u{2022}\u{2022}@nas/share");
+        assert_eq!(redact_uri_password("sftp://nas/share"), "sftp://nas/share");
+        assert_eq!(redact_uri_password("smb://user@nas/share"), "smb://user@nas/share");
+        assert_eq!(redact_uri_password("failed: ftp://u:p@h:21/x done"),
+            "failed: ftp://u:\u{2022}\u{2022}\u{2022}@h:21/x done");
+        assert_eq!(redact_uri_password("no uri here"), "no uri here");
+    }
+
+    #[test]
+    fn absolute_lexical_keeps_symlink_final() {
+        assert_eq!(absolute_lexical(Path::new("/a/b/../c")), PathBuf::from("/a/c"));
+        assert_eq!(absolute_lexical(Path::new("/a/./link")), PathBuf::from("/a/link"));
+        // A symlink component is never resolved to its target.
+        let dir = tmpdir("lexical");
+        let target = dir.join("target.txt");
+        fs::write(&target, b"x").unwrap();
+        let link = dir.join("link.txt");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert_eq!(absolute_lexical(&link), link);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trash_info_path_mapping() {
+        assert_eq!(
+            trash_info_for(Path::new("/home/u/.local/share/Trash/files/a.txt")),
+            Some(PathBuf::from("/home/u/.local/share/Trash/info/a.txt.trashinfo")));
+        assert_eq!(trash_info_for(Path::new("/home/u/Documents/a.txt")), None);
+        assert_eq!(trash_info_for(Path::new("/x/files/a.txt")), None);
+    }
+
+    #[test]
+    fn manual_trash_symlink_and_failure_cleanup() {
+        let dir = tmpdir("manualtrash");
+        let files = dir.join("Trash/files");
+        let info = dir.join("Trash/info");
+        fs::create_dir_all(&files).unwrap();
+        fs::create_dir_all(&info).unwrap();
+        // Symlink: Path= must name the link, not its target.
+        let target = dir.join("target.txt");
+        fs::write(&target, b"data").unwrap();
+        let link = dir.join("link.txt");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        manual_trash_one(&link, &files, &info, "2026-12-26T00:00:00").unwrap();
+        assert!(link.symlink_metadata().is_err(), "link moved");
+        assert!(target.exists(), "target untouched");
+        assert!(files.join("link.txt").symlink_metadata().unwrap().file_type().is_symlink());
+        let info_text = fs::read_to_string(info.join("link.txt.trashinfo")).unwrap();
+        assert!(info_text.contains(&format!("Path={}", percent_encode_path(&link))),
+            "Path= is the link itself: {info_text}");
+        // Move failure (source vanished) leaves no orphan .trashinfo.
+        let ghost = dir.join("ghost.txt");
+        assert!(manual_trash_one(&ghost, &files, &info, "2026-12-26T00:00:00").is_err());
+        assert!(info.join("ghost.txt.trashinfo").symlink_metadata().is_err(),
+            "trashinfo removed on move failure");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn breadcrumb_plan_never_clips_last() {
+        // Everything fits.
+        let plan = plan_breadcrumbs(&[50.0, 50.0, 50.0], 200.0, 10.0, 12.0);
+        assert_eq!(plan.indices, vec![0, 1, 2]);
+        assert!(!plan.ellipsis && plan.last_max_w.is_none());
+        // Middle crumbs drop behind …; last stays whole.
+        let plan = plan_breadcrumbs(&[50.0, 80.0, 80.0, 80.0, 60.0], 200.0, 10.0, 12.0);
+        assert_eq!(plan.indices, vec![0, 4]);
+        assert!(plan.ellipsis && plan.last_max_w.is_none());
+        // Trailing crumbs kept when they fit.
+        let plan = plan_breadcrumbs(&[40.0, 90.0, 40.0, 40.0], 190.0, 10.0, 12.0);
+        assert_eq!(plan.indices, vec![0, 2, 3]);
+        assert!(plan.ellipsis);
+        // First crumb too wide to keep: … + last.
+        let plan = plan_breadcrumbs(&[150.0, 60.0], 100.0, 10.0, 12.0);
+        assert_eq!(plan.indices, vec![1]);
+        assert!(plan.ellipsis && plan.last_max_w.is_none());
+        // Last alone too wide: only then is it ellipsized.
+        let plan = plan_breadcrumbs(&[50.0, 300.0], 120.0, 10.0, 12.0);
+        assert_eq!(plan.indices, vec![1]);
+        assert_eq!(plan.last_max_w, Some(120.0));
+        assert_eq!(ellipsize_to_width("abcdefghij", 35.0, |t| t.chars().count() as f32 * 10.0),
+            "ab…");
+        assert_eq!(ellipsize_to_width("ab", 35.0, |t| t.chars().count() as f32 * 10.0), "ab");
+    }
+
+    #[test]
+    fn list_columns_shared_offsets() {
+        let cols = list_columns(400.0, 96.0, 146.0, 28.0);
+        assert_eq!(cols.name_x, 46.0); // 8 + badge 28 + 10, header and row
+        assert_eq!(cols.size_right, 486.0);
+        assert_eq!(cols.modified_x, 508.0);
+        assert_eq!(cols.type_x, 654.0);
+        let compact = list_columns(400.0, 96.0, 146.0, 20.0);
+        assert_eq!(compact.name_x, 38.0);
+    }
+
+    #[test]
+    fn row_hover_fainter_than_selection() {
+        for dark in [true, false] {
+            let pal = palette(dark);
+            let hover = row_hover_color(&pal, 1.0);
+            let dist = |c: egui::Color32| (c.r() as i32 - pal.bg.r() as i32).abs();
+            assert!(dist(hover) < dist(pal.selected),
+                "hover must be fainter than selection dark={dark}");
+            assert!(dist(hover) > 0, "hover still visible dark={dark}");
+        }
+        assert_eq!(preview_content_width(268.0), 248.0);
+        assert_eq!(preview_content_width(10.0), 0.0);
+    }
+
+    #[test]
+    fn drop_filter_same_folder_copy_allowed() {
+        let dest = PathBuf::from("/home/u/docs");
+        let same = dest.join("a.txt");
+        let other = PathBuf::from("/home/u/other/b.txt");
+        // Ctrl-drag copy within the same folder keeps the path.
+        assert_eq!(drop_paths_filter(vec![same.clone()], &dest, true), vec![same.clone()]);
+        // Same-folder move is a no-op.
+        assert!(drop_paths_filter(vec![same], &dest, false).is_empty());
+        assert_eq!(drop_paths_filter(vec![other.clone()], &dest, false), vec![other]);
+        // Never drop a folder into itself, copy or move.
+        let folder = PathBuf::from("/home/u");
+        assert!(drop_paths_filter(vec![folder], &dest, true).is_empty());
+    }
+
+    #[test]
+    fn name_prefix_search_routing() {
+        let q = content_search::ParsedQuery::parse("name:Report");
+        assert_eq!(stripped_name_query(&q).as_deref(), Some("report"));
+        let q = content_search::ParsedQuery::parse("name:report ext:pdf");
+        assert_eq!(stripped_name_query(&q), None, "filters go to content engine");
+        let q = content_search::ParsedQuery::parse("name:report content:invoice");
+        assert_eq!(stripped_name_query(&q), None);
+        let q = content_search::ParsedQuery::parse("report");
+        assert_eq!(stripped_name_query(&q), None, "plain query unchanged");
+        let q = content_search::ParsedQuery::parse("name:a name:b");
+        assert_eq!(stripped_name_query(&q), None, "AND-ed terms go to content engine");
     }
 
 }

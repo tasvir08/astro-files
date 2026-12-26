@@ -545,6 +545,11 @@ pub struct SearchOutcome {
     pub cancelled: bool,
     /// True if `max_results` stopped the walk early.
     pub truncated: bool,
+    /// The `max_results` cap in effect for this search (0 = unlimited).
+    /// Carried in the outcome so the UI's truncation message can name
+    /// the real cap instead of hard-coding a number that may not match
+    /// the options actually used.
+    pub result_limit: usize,
     /// Entries examined (files + directories, root excluded).
     pub scanned: usize,
     /// Files whose content was actually read and searched.
@@ -555,6 +560,24 @@ pub struct SearchOutcome {
     pub skipped_too_large: usize,
     /// Entries that could not be read (permissions etc.).
     pub errors: usize,
+}
+
+impl SearchOutcome {
+    /// User-facing truncation message naming the actual cap, or `None`
+    /// if the search was not truncated.
+    pub fn truncation_message(&self) -> Option<String> {
+        if !self.truncated {
+            return None;
+        }
+        if self.result_limit > 0 {
+            Some(format!(
+                "Search stopped at {} results. Narrow the query.",
+                self.result_limit
+            ))
+        } else {
+            Some("Search stopped early. Narrow the query.".to_string())
+        }
+    }
 }
 
 /// Extensions whose content is never searched.
@@ -649,6 +672,7 @@ pub fn search_each(
     outcome: &mut SearchOutcome,
     on_hit: &mut dyn FnMut(SearchHit) -> bool,
 ) {
+    outcome.result_limit = options.max_results;
     if query.is_empty() {
         return;
     }
@@ -898,10 +922,32 @@ impl WalkState<'_> {
 
 /// Read at most `cap` bytes; `None` on error. Caller has already checked
 /// the metadata size against the cap, this guards against growth races.
+///
+/// Only regular files are opened, checked *before* opening: opening a
+/// FIFO blocks until a writer appears, so a post-open check is too
+/// late. The open itself uses O_NONBLOCK|O_NOFOLLOW so even a path
+/// swapped for a FIFO/symlink after the check cannot block or redirect
+/// the read; the handle is then re-checked as a regular file.
 fn read_capped(path: &Path, cap: u64) -> Option<Vec<u8>> {
-    let mut f = fs::File::open(path).ok()?;
-    // Re-check on the open handle: if the path was swapped for a FIFO/device
-    // after the walk, do not read from it.
+    let md = fs::symlink_metadata(path).ok()?;
+    if !md.is_file() || md.file_type().is_symlink() {
+        return None;
+    }
+    let mut f = {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+                .open(path)
+                .ok()?
+        }
+        #[cfg(not(unix))]
+        {
+            fs::File::open(path).ok()?
+        }
+    };
     if !f.metadata().map(|m| m.is_file()).unwrap_or(false) {
         return None;
     }
@@ -1167,6 +1213,13 @@ mod tests {
         let out = search(&t.0, &ParsedQuery::parse("needle"), &opts, &AtomicBool::new(false));
         assert_eq!(out.hits.len(), 2);
         assert!(out.truncated);
+        // The outcome carries the real cap for the UI message.
+        assert_eq!(out.result_limit, 2);
+        assert_eq!(
+            out.truncation_message().as_deref(),
+            Some("Search stopped at 2 results. Narrow the query.")
+        );
+        assert_eq!(run(&t.0, "needle").truncation_message(), None);
         // Streaming callback can stop early.
         let mut seen = 0;
         let mut outcome = SearchOutcome::default();
@@ -1267,4 +1320,26 @@ mod tests {
         assert_eq!(out.hits[0].line, Some(1));
     }
 
+    #[test]
+    fn read_capped_refuses_fifo_and_symlink_before_open() {
+        let td = TempDir::new("read-capped");
+        let real = td.write("real.txt", b"needle");
+        assert_eq!(read_capped(&real, 1024).unwrap(), b"needle");
+        #[cfg(unix)]
+        {
+            let link = td.0.join("link.txt");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            assert!(read_capped(&link, 1024).is_none(), "symlinks are not followed");
+            let fifo = td.0.join("pipe.txt");
+            if std::process::Command::new("mkfifo").arg(&fifo).status().map(|s| s.success()).unwrap_or(false) {
+                let (tx, rx) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    let _ = tx.send(read_capped(&fifo, 1024));
+                });
+                let got = rx.recv_timeout(Duration::from_secs(5))
+                    .expect("read_capped hung opening a FIFO");
+                assert!(got.is_none());
+            }
+        }
+    }
 }

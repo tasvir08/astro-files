@@ -22,10 +22,21 @@ const DENY: &[&str] = &[".cache", "Trash", ".local/share/Trash", "flatpak", ".va
 
 fn denied(path: &Path, home: &Path) -> bool {
     let Ok(rel) = path.strip_prefix(home) else { return false };
+    // Any `.git` component, at any depth: repository internals are huge,
+    // churn constantly, and are never a useful search hit. Component
+    // match, so `.gitignore` / `.github` / `x.git` stay searchable.
+    if rel.components().any(|c| c.as_os_str() == ".git") { return true; }
     let s = rel.to_string_lossy();
     DENY.iter().any(|d| s == *d || (s.len() > d.len() && s.starts_with(d) && s.as_bytes()[d.len()] == b'/'))
         || s.starts_with(".cache/")
         || s.contains("/.cache/")
+}
+
+/// True if a cached path passes through a `.git` directory. Applied on
+/// cache load too, so a cache written before `.git` was denied does not
+/// keep serving repository internals until it goes stale.
+fn path_in_git(p: &str) -> bool {
+    Path::new(p).components().any(|c| c.as_os_str() == ".git")
 }
 
 /// Parallel walk of home (name-only, no per-file stat beyond file_type).
@@ -83,8 +94,30 @@ pub fn save_cache(idx: &Index, path: &Path) {
         buf.extend_from_slice(&(idx.names_lower[i].len() as u32).to_le_bytes());
         buf.extend_from_slice(idx.names_lower[i].as_bytes());
     }
-    let tmp = path.with_extension("bin.tmp");
-    if fs::write(&tmp, &buf).is_ok() { let _ = fs::rename(&tmp, path); }
+    // Atomic-ish save via a uniquely named temp in the same directory,
+    // created with create_new (0600: the cache lists home paths).
+    // A predictable `index-v1.bin.tmp` could be a planted symlink that
+    // fs::write would follow, and two concurrent saves would race on it.
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    static SAVE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "index".into());
+    for _ in 0..1000 {
+        let seq = SAVE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = dir.join(format!(".{name}.tmp-{}-{seq}", std::process::id()));
+        match fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp) {
+            Ok(mut f) => {
+                let ok = f.write_all(&buf).and_then(|()| f.sync_all()).is_ok();
+                drop(f);
+                if ok && fs::rename(&tmp, path).is_ok() { return; }
+                let _ = fs::remove_file(&tmp);
+                return;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return,
+        }
+    }
 }
 
 pub fn load_cache(path: &Path) -> Option<Index> {
@@ -95,7 +128,16 @@ pub fn load_cache(path: &Path) -> Option<Index> {
     let rd_u32 = |b: &[u8], p: &mut usize| -> Option<u32> { let v = u32::from_le_bytes(b.get(*p..*p+4)?.try_into().ok()?); *p += 4; Some(v) };
     let built = rd_u64(&buf, &mut pos)?;
     let count = rd_u32(&buf, &mut pos)? as usize;
-    let mut idx = Index { built_at: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(built)), ..Default::default() };
+    // Validate the timestamp before constructing a SystemTime:
+    // UNIX_EPOCH + Duration::from_secs(huge) panics on overflow (and
+    // this app builds with panic=abort), so a corrupt/hostile cache
+    // could crash startup. A build time in the future beyond clock
+    // skew is likewise not believable — reject and rebuild.
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_secs()).unwrap_or(0);
+    if built > now.saturating_add(86_400) { return None; }
+    let built_at = SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(built))?;
+    let mut idx = Index { built_at: Some(built_at), ..Default::default() };
     let count = count.min(buf.len() / 10 + 1); // corrupt cache cannot force huge alloc
     idx.paths.reserve(count); idx.names_lower.reserve(count); idx.paths_lower.reserve(count); idx.is_dir.reserve(count);
     for _ in 0..count {
@@ -104,6 +146,7 @@ pub fn load_cache(path: &Path) -> Option<Index> {
         let p = String::from_utf8_lossy(buf.get(pos..pos+pl)?).into_owned(); pos += pl;
         let nl = rd_u32(&buf, &mut pos)? as usize;
         let n = String::from_utf8_lossy(buf.get(pos..pos+nl)?).into_owned(); pos += nl;
+        if path_in_git(&p) { continue; }
         idx.paths_lower.push(p.to_lowercase());
         idx.paths.push(p); idx.names_lower.push(n); idx.is_dir.push(is_dir);
     }
@@ -236,6 +279,82 @@ mod tests {
         let hits = query(&idx, "report", 10);
         assert_eq!(hits.len(), 10);
         assert_eq!(idx.names_lower[hits[0]], "report000.txt");
+    }
+    #[test]
+    fn denied_git_any_depth_but_not_lookalikes() {
+        let home = Path::new("/home/x");
+        assert!(denied(Path::new("/home/x/.git"), home));
+        assert!(denied(Path::new("/home/x/.git/objects/ab/cdef"), home));
+        assert!(denied(Path::new("/home/x/proj/.git/config"), home));
+        assert!(denied(Path::new("/home/x/a/b/.git"), home));
+        assert!(!denied(Path::new("/home/x/.gitignore"), home));
+        assert!(!denied(Path::new("/home/x/.github/workflows/ci.yml"), home));
+        assert!(!denied(Path::new("/home/x/proj.git/readme"), home));
+        assert!(!denied(Path::new("/home/x/git/notes.txt"), home));
+        // End to end: a repo in the tree contributes no .git entries.
+        let (base, _) = fixture();
+        fs::create_dir_all(base.join("proj/.git/objects")).unwrap();
+        fs::write(base.join("proj/.git/config"), b"x").unwrap();
+        fs::write(base.join("proj/.git/objects/report-blob"), b"x").unwrap();
+        fs::write(base.join("proj/report-code.rs"), b"x").unwrap();
+        let idx = build_index(&base);
+        assert!(idx.paths.iter().all(|p| !p.contains("/.git/") && !p.ends_with("/.git")),
+            ".git must not be indexed: {:?}", idx.paths);
+        assert!(idx.paths.iter().any(|p| p.ends_with("report-code.rs")));
+        let _ = fs::remove_dir_all(&base);
+    }
+    #[test]
+    fn cache_bad_timestamp_rejected_without_panic() {
+        let (base, idx) = fixture();
+        let cache = base.join("index-v1.bin");
+        save_cache(&idx, &cache);
+        let good = fs::read(&cache).unwrap();
+        // built_unix is bytes 9..17. u64::MAX overflowed
+        // UNIX_EPOCH + Duration (panic=abort in release).
+        for bad in [u64::MAX, u64::MAX / 2, 253_402_300_800 /* year 9999 */] {
+            let mut buf = good.clone();
+            buf[9..17].copy_from_slice(&bad.to_le_bytes());
+            fs::write(&cache, &buf).unwrap();
+            assert!(load_cache(&cache).is_none(), "built={bad} must be rejected");
+        }
+        // A sane recent timestamp still loads.
+        fs::write(&cache, &good).unwrap();
+        assert!(load_cache(&cache).is_some());
+        let _ = fs::remove_dir_all(&base);
+    }
+    #[test]
+    fn save_cache_unique_tmp_never_follows_planted_symlink() {
+        let (base, idx) = fixture();
+        let cache = base.join("index-v1.bin");
+        // Planted symlink at the old predictable temp name, plus a
+        // pre-existing cache that must be replaced atomically.
+        let victim = base.join("victim.txt"); fs::write(&victim, b"precious").unwrap();
+        std::os::unix::fs::symlink(&victim, base.join("index-v1.bin.tmp")).unwrap();
+        save_cache(&idx, &cache);
+        assert_eq!(fs::read(&victim).unwrap(), b"precious", "save must not write through a planted tmp symlink");
+        assert_eq!(load_cache(&cache).unwrap().len(), idx.len());
+        // Second save replaces cleanly; no temp leftovers of ours.
+        save_cache(&idx, &cache);
+        assert_eq!(load_cache(&cache).unwrap().paths, idx.paths);
+        let leftovers: Vec<_> = fs::read_dir(&base).unwrap().flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(&format!(".tmp-{}", std::process::id())))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+        let _ = fs::remove_dir_all(&base);
+    }
+    #[test]
+    fn load_cache_filters_git_entries_from_old_cache() {
+        let (base, mut idx) = fixture();
+        idx.paths.push(format!("{}/proj/.git/config", base.display()));
+        idx.paths_lower.push(idx.paths.last().unwrap().to_lowercase());
+        idx.names_lower.push("config".into());
+        idx.is_dir.push(false);
+        let cache = base.join("index-v1.bin");
+        save_cache(&idx, &cache);
+        let loaded = load_cache(&cache).unwrap();
+        assert!(loaded.paths.iter().all(|p| !p.contains("/.git/")), "{:?}", loaded.paths);
+        assert_eq!(loaded.len(), idx.len() - 1);
+        let _ = fs::remove_dir_all(&base);
     }
     #[test]
     fn cache_roundtrip() {

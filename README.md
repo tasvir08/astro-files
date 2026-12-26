@@ -1,4 +1,4 @@
-# Astro Files 3.0.0
+# Astro Files 3.0.4
 
 An extremely fast, clean alternative file manager for Linux Mint.
 Native Rust desktop app (egui) — not a web page, no Electron, one small binary.
@@ -14,8 +14,8 @@ Small icon toolbar with tooltips — no big labeled buttons, no clutter text.
 
 ## Install on Mint (easiest)
 
-1. Download `astro-files_3.0.0_amd64.deb`
-2. Double-click it and click **Install** (or: `sudo apt install ./astro-files_3.0.0_amd64.deb`)
+1. Download `astro-files_3.0.4_amd64.deb`
+2. Double-click it and click **Install** (or: `sudo apt install ./astro-files_3.0.4_amd64.deb`)
 3. Open **Astro Files** from your application menu.
 
 Alternative (no sudo): unzip `astro-files.zip`, then run `./install.sh`.
@@ -29,12 +29,19 @@ The binary was built on Ubuntu 24.04, so it runs on current/newest Mint
 releases (glibc 2.39+). On much older Mint versions, build from source:
 install Rust from https://rustup.rs, then `cargo build --release`.
 
+## What's new in 3.0.4
+
+- Bug-fix only release: trash partial-failure/undo, bulk-rename rollback
+  data loss, archive symlink/wildcard/split-archive handling, git
+  fsmonitor code execution, breadcrumb clipping, hover vs selection,
+  list alignment, status-bar clutter, cut clipboard, search name: queries.
+- 182 tests.
+
 ## What's new in 3.0.0
 
 - Darker neutral-grey dark theme (silver accent, no blue/purple) and a
   cleaner grey light theme; both WCAG-checked.
-- Short normal right-click menus; Compress submenu (ZIP / 7Z / TAR.GZ —
-  non-ZIP formats land next update, ZIP is created meanwhile).
+- Short normal right-click menus; Compress submenu (ZIP / 7Z / TAR / TAR.GZ / TAR.XZ / TAR.ZST / TAR.BZ2).
 - Search centred in the toolbar (~340px, no layout shift).
 - Network + Connect to Server in the sidebar (SMB/SFTP/FTP/WebDAV via GVfs).
 - Preview is a right-side drawer (Space toggles); Quick Look removed.
@@ -246,7 +253,7 @@ install Rust from https://rustup.rs, then `cargo build --release`.
   or open a single file; create ZIP from a selection. Path-traversal
   entries are rejected.
 - **Dual pane** (F3), **bulk rename** with pattern preview
-  (`{name}-{n:03}`), **redo** (Ctrl+Y / Ctrl+Shift+Z), **Space Quick Look**
+  (`{name}-{n:03}`), **redo** (Ctrl+Y / Ctrl+Shift+Z), **Space preview drawer**
   overlay, **command palette** (Ctrl+P), **grouping** by type/date,
   **colour tags**, **pinned tabs + saved session**, **Git status dots**
   in repositories, **folder sizes on demand + disk-usage view**,

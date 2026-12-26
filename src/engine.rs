@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -71,12 +71,17 @@ pub(crate) fn fsync_dir(p: &Path) {
 
 /// rename(2) silently replaces an existing destination. renameat2 with
 /// RENAME_NOREPLACE refuses instead, closing the check-then-rename race.
-pub(crate) fn rename_noreplace(src: &Path, dst: &Path) -> Result<(), String> {
+/// The io::Error form keeps the errno, so callers (same-filesystem move)
+/// can still tell EXDEV apart from a refused overwrite.
+pub(crate) fn rename_noreplace_io(src: &Path, dst: &Path) -> std::io::Result<()> {
     if occupied(dst) {
-        return Err(format!("{} already exists; refusing to overwrite", dst.display()));
+        return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists,
+            format!("{} already exists; refusing to overwrite", dst.display())));
     }
-    let csrc = std::ffi::CString::new(src.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
-    let cdst = std::ffi::CString::new(dst.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
+    let csrc = std::ffi::CString::new(src.as_os_str().as_bytes())
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    let cdst = std::ffi::CString::new(dst.as_os_str().as_bytes())
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
     // RENAME_NOREPLACE = 1
     let r = unsafe { libc::syscall(libc::SYS_renameat2, libc::AT_FDCWD, csrc.as_ptr(), libc::AT_FDCWD, cdst.as_ptr(), 1u32) };
     if r == 0 { return Ok(()); }
@@ -84,10 +89,17 @@ pub(crate) fn rename_noreplace(src: &Path, dst: &Path) -> Result<(), String> {
     if e.raw_os_error() == Some(libc::ENOSYS) || e.raw_os_error() == Some(libc::EINVAL) {
         // Old kernel/filesystem without renameat2: re-check then rename.
         // A narrow race remains on such systems; still never knowingly replace.
-        if occupied(dst) { return Err(format!("{} already exists; refusing to overwrite", dst.display())); }
-        return fs::rename(src, dst).map_err(|e| e.to_string());
+        if occupied(dst) {
+            return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists,
+                format!("{} already exists; refusing to overwrite", dst.display())));
+        }
+        return fs::rename(src, dst);
     }
-    Err(e.to_string())
+    Err(e)
+}
+
+pub(crate) fn rename_noreplace(src: &Path, dst: &Path) -> Result<(), String> {
+    rename_noreplace_io(src, dst).map_err(|e| e.to_string())
 }
 
 /// Create `dir` and every level from `guard_from` down to it, refusing to
@@ -111,7 +123,10 @@ fn ensure_dir_guarded(dir: &Path, guard_from: &Path) -> Result<(), String> {
             }
             Ok(m) if m.is_dir() => {}
             Ok(_) => return Err(format!("{} exists and is not a folder", level.display())),
-            Err(_) => match fs::create_dir(&level) {
+            // Created 0700, like partial files 0600: a private source
+            // folder's copy must not be world-traversable mid-copy.
+            // The exact source mode is applied after the copy finishes.
+            Err(_) => match fs::DirBuilder::new().mode(0o700).create(&level) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                     // Lost a race: accept only a real directory.
@@ -264,13 +279,17 @@ static PARTIAL_SEQ: AtomicU64 = AtomicU64::new(0);
 /// Create a uniquely named partial file next to `dst` with create_new.
 /// Never removes or truncates a pre-existing file at a predictable
 /// partial path (another operation's partial, or a planted symlink).
+/// Created 0600 regardless of umask: the partial holds the source's
+/// bytes while copying, so a private (0600) source must not sit
+/// world-readable under a temp name until the final chmod. The exact
+/// source mode is applied before the rename into place.
 fn create_partial(dst: &Path) -> Result<(PathBuf, fs::File), String> {
     let parent = dst.parent().unwrap_or(Path::new("."));
     let name = dst.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
     for _ in 0..1000 {
         let seq = PARTIAL_SEQ.fetch_add(1, Ordering::Relaxed);
         let partial = parent.join(format!(".{name}.astro-partial-{}-{seq}", std::process::id()));
-        match fs::OpenOptions::new().write(true).create_new(true).open(&partial) {
+        match fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&partial) {
             Ok(f) => return Ok((partial, f)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(format!("could not create temporary file {}: {e}", partial.display())),
@@ -294,8 +313,12 @@ fn copy_one_file(src: &Path, dst: &Path, root_dst: &Path, size: u64, mode: u32, 
         if cloned {
             done.fetch_add(size, Ordering::Relaxed);
         } else if size < 128 * 1024 {
+            // Cap the read at the scanned size: read_to_end on a file
+            // that grew (or was swapped for a huge one) after scanning
+            // would allocate without bound. Growth is caught by the
+            // changed-during-copy check below and the copy discarded.
             let mut buf = Vec::with_capacity(size as usize);
-            input.read_to_end(&mut buf).map_err(|e| e.to_string())?;
+            Read::by_ref(&mut input).take(size).read_to_end(&mut buf).map_err(|e| e.to_string())?;
             output.write_all(&buf).map_err(|e| e.to_string())?;
             done.fetch_add(buf.len() as u64, Ordering::Relaxed);
         } else {
@@ -321,11 +344,16 @@ fn copy_one_file(src: &Path, dst: &Path, root_dst: &Path, size: u64, mode: u32, 
                 input.seek(SeekFrom::Start(already as u64)).map_err(|e| e.to_string())?;
                 output.seek(SeekFrom::Start(already as u64)).map_err(|e| e.to_string())?;
                 let mut buf = vec![0u8; 1024 * 1024];
-                loop {
+                // Bounded by the scanned size for the same reason as the
+                // small-file path: a grown source must not fill the disk
+                // before the changed-during-copy check discards it.
+                while remaining > 0 {
                     if !ctl.wait_if_paused() { return Err("cancelled".into()); }
-                    let n = input.read(&mut buf).map_err(|e| e.to_string())?;
+                    let want = (remaining as usize).min(buf.len());
+                    let n = input.read(&mut buf[..want]).map_err(|e| e.to_string())?;
                     if n == 0 { break; }
                     output.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+                    remaining -= n as i64;
                     done.fetch_add(n as u64, Ordering::Relaxed);
                 }
             }
@@ -336,7 +364,13 @@ fn copy_one_file(src: &Path, dst: &Path, root_dst: &Path, size: u64, mode: u32, 
         if now.len() != size || now.mtime() != mtime || now.mtime_nsec() != mtime_nsec {
             return Err(format!("{} changed during copy; copy discarded", src.display()));
         }
-        if mode & 0o777 != 0o644 { output.set_permissions(fs::Permissions::from_mode(mode & 0o777)).ok(); }
+        // Always set the exact source mode (setuid/setgid/sticky
+        // stripped): the partial starts 0600, and assuming "0644 is
+        // what umask would have made anyway" left copies of 0644 files
+        // at 0600 under a restrictive umask. A chmod failure fails the
+        // copy rather than silently landing with the wrong mode.
+        output.set_permissions(fs::Permissions::from_mode(mode & 0o777))
+            .map_err(|e| format!("could not set permissions on {}: {e}", dst.display()))?;
         if durable { output.sync_all().map_err(|e| e.to_string())?; }
         drop(output);
         // Size verify (default).
@@ -571,7 +605,11 @@ pub fn move_pairs_report(pairs: &[(PathBuf, PathBuf)], ctl: &OpControl, on_progr
             continue;
         }
         if let Some(p) = d.parent() { let _ = fs::create_dir_all(p); }
-        match fs::rename(s, d) {
+        // rename_noreplace, not fs::rename: the occupied() check above
+        // and a plain rename leave a race where a destination created
+        // in between is silently replaced. RENAME_NOREPLACE closes it;
+        // the errno is preserved so EXDEV still falls back to copying.
+        match rename_noreplace_io(s, d) {
             Ok(()) => {
                 if let Some(p) = s.parent() { fsync_dir(p); }
                 if let Some(p) = d.parent() { fsync_dir(p); }
@@ -900,6 +938,84 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
+    #[test]
+    fn partial_created_0600_and_copy_mode_exact() {
+        let base = tmp("modes");
+        // Partial is 0600 from birth, whatever the umask: a private
+        // source must not be readable under its temp name mid-copy.
+        let (partial, f) = create_partial(&base.join("out.txt")).unwrap();
+        assert_eq!(f.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        drop(f); let _ = fs::remove_file(&partial);
+        // Exact mode always, including plain 0644 (previously skipped
+        // on the assumption umask would produce it) and 0600/0640/0755.
+        let ctl = OpControl::new();
+        for mode in [0o600u32, 0o640, 0o644, 0o755, 0o444] {
+            let src = base.join(format!("src-{mode:o}.txt"));
+            fs::write(&src, b"data").unwrap();
+            fs::set_permissions(&src, fs::Permissions::from_mode(mode)).unwrap();
+            let dst = base.join(format!("dst-{mode:o}.txt"));
+            let errs = copy_pairs(&[(src, dst.clone())], &ctl, &|_| {});
+            assert!(errs.is_empty(), "mode {mode:o}: {errs:?}");
+            assert_eq!(fs::metadata(&dst).unwrap().permissions().mode() & 0o777, mode,
+                "copy must land with exact mode {mode:o}");
+        }
+        // Directories likewise: created private, exact mode at the end.
+        for mode in [0o700u32, 0o750, 0o755] {
+            let src = base.join(format!("srcdir-{mode:o}"));
+            fs::create_dir_all(&src).unwrap();
+            fs::write(src.join("f.txt"), b"x").unwrap();
+            fs::set_permissions(&src, fs::Permissions::from_mode(mode)).unwrap();
+            let dst = base.join(format!("dstdir-{mode:o}"));
+            let errs = copy_pairs(&[(src, dst.clone())], &ctl, &|_| {});
+            assert!(errs.is_empty(), "dir mode {mode:o}: {errs:?}");
+            assert_eq!(fs::metadata(&dst).unwrap().permissions().mode() & 0o777, mode);
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+    #[test]
+    fn small_file_read_capped_at_scanned_size() {
+        // Source grew after scanning: copy_one_file is handed the stale
+        // smaller size. The read must stop there (no unbounded
+        // read_to_end) and the changed-source check must discard the
+        // copy instead of landing a truncated file.
+        let base = tmp("capped");
+        let src = base.join("src.txt");
+        fs::write(&src, vec![b'x'; 100_000]).unwrap();
+        let meta = fs::metadata(&src).unwrap();
+        let dst = base.join("dst.txt");
+        let done = AtomicU64::new(0);
+        let ctl = OpControl::new();
+        let r = copy_one_file(&src, &dst, &dst, 10, 0o644,
+            meta.mtime(), meta.mtime_nsec(), false, &done, &ctl);
+        assert!(r.is_err(), "grown source must be discarded, got {r:?}");
+        assert!(!dst.exists(), "no truncated copy may land");
+        assert!(done.load(Ordering::Relaxed) <= 10, "read capped at scanned size");
+        let leftovers: Vec<_> = fs::read_dir(&base).unwrap().flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains("astro-partial"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+        let _ = fs::remove_dir_all(&base);
+    }
+    #[test]
+    fn move_same_fs_uses_noreplace_and_keeps_both_on_collision() {
+        // Destination appearing at move time (here: already present,
+        // incl. as a broken symlink) must refuse, never replace —
+        // the rename itself is RENAME_NOREPLACE, so there is no
+        // check-then-rename window either.
+        let base = tmp("mv-noreplace");
+        let src = base.join("src.txt"); fs::write(&src, b"new").unwrap();
+        let dst = base.join("dst.txt"); fs::write(&dst, b"old").unwrap();
+        let ctl = OpControl::new();
+        assert!(!move_pairs(&[(src.clone(), dst.clone())], &ctl, &|_| {}).is_empty());
+        assert_eq!(fs::read(&src).unwrap(), b"new");
+        assert_eq!(fs::read(&dst).unwrap(), b"old");
+        // And a clean same-filesystem move still just renames.
+        let dst2 = base.join("moved.txt");
+        assert!(move_pairs(&[(src.clone(), dst2.clone())], &ctl, &|_| {}).is_empty());
+        assert!(!src.exists());
+        assert_eq!(fs::read(&dst2).unwrap(), b"new");
+        let _ = fs::remove_dir_all(&base);
+    }
     #[test]
     fn cancelled_report_pair_not_ok() {
         let base = tmp("cancelreport");
